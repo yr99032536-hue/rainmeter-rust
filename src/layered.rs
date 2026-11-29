@@ -1,0 +1,369 @@
+use crate::skin::{MeterKind, Skin};
+use std::ptr::{NonNull, null, null_mut};
+
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+use windows_sys::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
+    HBITMAP, HDC, HGDIOBJ, RGBQUAD, SRCCOPY, SelectObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+
+pub struct AlphaSurface {
+    black: Dib,
+    white: Dib,
+    size: SIZE,
+}
+
+impl AlphaSurface {
+    pub fn new(width: i32, height: i32) -> Result<Self, String> {
+        if width <= 0 || height <= 0 {
+            return Err("layered surface dimensions must be positive".into());
+        }
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .filter(|pixels| *pixels <= isize::MAX as usize / 4)
+            .ok_or("layered surface is too large")?;
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        Ok(Self {
+            black: Dib::new(size, pixels)?,
+            white: Dib::new(size, pixels)?,
+            size,
+        })
+    }
+
+    pub fn present(&mut self, window: HWND, opacity: u8, skin: &Skin) -> Result<(), String> {
+        if window.is_null() {
+            return Err("cannot present a layered surface without a window".into());
+        }
+        self.render_skin(skin);
+        self.submit(window, opacity)
+    }
+
+    pub fn submit(&self, window: HWND, opacity: u8) -> Result<(), String> {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let origin = POINT { x: 0, y: 0 };
+        // SAFETY: The caller supplies a live layered window on this thread. All structures and
+        // the source DC stay alive for this synchronous operation. No destination position is set.
+        let success = unsafe {
+            UpdateLayeredWindow(
+                window,
+                null_mut(),
+                null(),
+                &self.size,
+                self.black.dc,
+                &origin,
+                0,
+                &blend,
+                ULW_ALPHA,
+            )
+        };
+        if success == 0 {
+            Err(win32_error("UpdateLayeredWindow"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn render_skin(&mut self, skin: &Skin) {
+        let bars_only = skin.meters.iter().filter(|m| m.visible).all(|m| {
+            m.container.is_none() && matches!(m.kind, MeterKind::Bar { .. } | MeterKind::Box { .. })
+        });
+        if bars_only && self.render(|dc| crate::shape::draw_bars(dc, skin).is_ok()) {
+            return;
+        }
+        self.render(|dc| {
+            crate::desktop::draw_contents(dc, skin);
+            true
+        });
+    }
+
+    fn render(&mut self, mut paint: impl FnMut(HDC) -> bool) -> bool {
+        const BLACK: [u8; 4] = [0, 0, 0, 255];
+        const WHITE: [u8; 4] = [255; 4];
+        // SAFETY: Finish earlier GDI operations, including capture, before modifying DIB memory.
+        unsafe { GdiFlush() };
+        self.black.pixels().fill(BLACK);
+        self.white.pixels().fill(WHITE);
+        if !paint(self.black.dc) || !paint(self.white.dc) {
+            return false;
+        }
+        // SAFETY: The two DCs are private to this thread. Flush their pending draws before
+        // reading the memory and writing the alpha channel.
+        unsafe { GdiFlush() };
+        premultiply(self.black.pixels(), self.white.pixels());
+        true
+    }
+
+    /// Copies the last frame against black for a caller-owned paint or print DC.
+    pub fn capture(&self, target: HDC) -> Result<(), String> {
+        // SAFETY: Both DCs remain live through the blit, and the receiver owns the source DIB.
+        let success = unsafe {
+            BitBlt(
+                target,
+                0,
+                0,
+                self.size.cx,
+                self.size.cy,
+                self.black.dc,
+                0,
+                0,
+                SRCCOPY,
+            )
+        };
+        if success == 0 {
+            Err(win32_error("BitBlt"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn blend_text_mask(
+    dc: HDC,
+    bounds: &RECT,
+    color: [u8; 4],
+    paint: impl FnOnce(HDC, &mut RECT),
+) {
+    let width = bounds.right.saturating_sub(bounds.left);
+    let height = bounds.bottom.saturating_sub(bounds.top);
+    let size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let Some(pixels) = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|size| *size <= isize::MAX as usize / 4)
+    else {
+        return;
+    };
+    let Ok(mut mask) = Dib::new(size, pixels) else {
+        return;
+    };
+    mask.pixels().fill([0; 4]);
+    paint(
+        mask.dc,
+        &mut RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+    );
+    // SAFETY: Flush the paint to the private DIB before reading those pixels.
+    unsafe { GdiFlush() };
+    for pixel in mask.pixels() {
+        let alpha = (u16::from(pixel[1]) * u16::from(color[3]) + 127) / 255;
+        let value = |channel| ((u16::from(color[channel]) * alpha + 127) / 255) as u8;
+        *pixel = [value(2), value(1), value(0), alpha as u8];
+    }
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    // SAFETY: Both DCs and the premultiplied mask remain live throughout the blend.
+    unsafe {
+        AlphaBlend(
+            dc,
+            bounds.left,
+            bounds.top,
+            width,
+            height,
+            mask.dc,
+            0,
+            0,
+            width,
+            height,
+            blend,
+        )
+    };
+}
+
+struct Dib {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    first_pixel: NonNull<[u8; 4]>,
+    pixel_count: usize,
+}
+
+impl Dib {
+    fn new(size: SIZE, pixel_count: usize) -> Result<Self, String> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.cx,
+                biHeight: -size.cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbReserved: 0,
+            }],
+        };
+        // SAFETY: The DIB header describes a top-down 32-bit surface. Each successful handle
+        // transfer is paired with cleanup on error or in `Drop`.
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return Err(win32_error("CreateCompatibleDC"));
+            }
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let first_pixel = match NonNull::new(bits.cast()).filter(|_| !bitmap.is_null()) {
+                Some(pixels) => pixels,
+                None => {
+                    let error = win32_error("CreateDIBSection");
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap);
+                    }
+                    DeleteDC(dc);
+                    return Err(error);
+                }
+            };
+            let previous = SelectObject(dc, bitmap);
+            if previous.is_null() || previous as isize == -1 {
+                let error = win32_error("SelectObject");
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return Err(error);
+            }
+            Ok(Self {
+                dc,
+                bitmap,
+                previous,
+                first_pixel,
+                pixel_count,
+            })
+        }
+    }
+
+    fn pixels(&mut self) -> &mut [[u8; 4]] {
+        // SAFETY: This DIB uniquely owns width * height BGRA pixels. The 32bpp stride is width * 4
+        // bytes, already DWORD aligned. The caller synchronizes GDI before CPU access.
+        unsafe { std::slice::from_raw_parts_mut(self.first_pixel.as_ptr(), self.pixel_count) }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        // SAFETY: Restore the original bitmap before releasing the selected DIB and its DC.
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+fn premultiply(black: &mut [[u8; 4]], white: &[[u8; 4]]) {
+    for (pixel, other) in black.iter_mut().zip(white) {
+        // Compositing with black supplies premultiplied RGB. With white, each channel gains
+        // 255 - alpha. Use the median to tolerate channel-specific antialiasing and rounding.
+        let blue_delta = other[0].saturating_sub(pixel[0]);
+        let green_delta = other[1].saturating_sub(pixel[1]);
+        let red_delta = other[2].saturating_sub(pixel[2]);
+        let lowest = blue_delta.min(green_delta);
+        let highest = blue_delta.max(green_delta);
+        let alpha = 255 - red_delta.clamp(lowest, highest);
+        *pixel = [
+            pixel[0].min(alpha),
+            pixel[1].min(alpha),
+            pixel[2].min(alpha),
+            alpha,
+        ];
+    }
+}
+
+fn win32_error(operation: &str) -> String {
+    format!("{operation} failed: {}", std::io::Error::last_os_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_bars_match_reference_bgra_at_every_pixel() {
+        let mut skin = Skin::from_ini(
+            r#"
+[Rainmeter]
+Update=50
+BackgroundMode=2
+SolidColor=87,15,79,38
+[Level]
+Measure=Calc
+Formula=Counter
+MaxValue=16
+[Base]
+Meter=Image
+X=-2
+Y=-1
+W=9
+H=8
+SolidColor=43,22,11,255
+[Left]
+Meter=Bar
+MeasureName=Level
+X=1
+Y=1
+W=15
+H=18
+SolidColor=0,0,0,1
+BarColor=219,181,73,50
+[Right]
+Meter=Bar
+MeasureName=Level
+X=10
+Y=12
+W=14
+H=14
+BarOrientation=Horizontal
+Flip=1
+SolidColor=120,81,109,215
+BarColor=42,98,44,255
+"#,
+        )
+        .unwrap();
+        let mut batched = AlphaSurface::new(skin.width, skin.height).unwrap();
+        let mut reference = AlphaSurface::new(skin.width, skin.height).unwrap();
+        // SAFETY: SYSTEMTIME contains eight integer fields. This fixture uses only Counter.
+        let time = unsafe { std::mem::zeroed() };
+        for tick in 0..=17 {
+            skin.update(tick, &time);
+            assert!(batched.render(|dc| crate::shape::draw_bars(dc, &skin).is_ok()));
+            reference.render(|dc| {
+                crate::desktop::draw_contents(dc, &skin);
+                true
+            });
+            for (i, (got, want)) in batched
+                .black
+                .pixels()
+                .iter()
+                .zip(reference.black.pixels())
+                .enumerate()
+            {
+                assert_eq!(got, want, "tick {tick} at pixel {i}");
+            }
+        }
+    }
+}

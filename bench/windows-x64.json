@@ -1,0 +1,124 @@
+{
+  "platform": "Windows x64",
+  "baseline": "4.5.28.3936",
+  "installed_binary_sha256": "B8D0422FB7A6EE4A0B59DA28941B9D4621610F0AA3E942F5CBF0A301CBE87267",
+  "seconds_per_sample": 12,
+  "warmup_seconds": 8,
+  "skin_count": 12,
+  "plugins": [
+    "EasyBlur",
+    "WebNowPlaying",
+    "AudioLevel"
+  ],
+  "method": "Pool by matching media fingerprint. Require the same single paused media session at both endpoints and silent visualizer frames at both endpoints. For each fingerprint retain the earliest equal number of runs of each build, irrespective of counters. Work between the two endpoints is not continuously traced.",
+  "original": [
+    {
+      "PrivateMiB": 279.779,
+      "WorkingSetMiB": 333.977,
+      "CpuMsPerSecond": 6.455,
+      "MillionCyclesPerSecond": 168.925
+    },
+    {
+      "PrivateMiB": 275.656,
+      "WorkingSetMiB": 331.123,
+      "CpuMsPerSecond": 113.376,
+      "MillionCyclesPerSecond": 166.37
+    },
+    {
+      "PrivateMiB": 274.695,
+      "WorkingSetMiB": 330.902,
+      "CpuMsPerSecond": 54.037,
+      "MillionCyclesPerSecond": 161.749
+    },
+    {
+      "PrivateMiB": 277.188,
+      "WorkingSetMiB": 332.375,
+      "CpuMsPerSecond": 62.884,
+      "MillionCyclesPerSecond": 178.57
+    },
+    {
+      "PrivateMiB": 275.896,
+      "WorkingSetMiB": 333.043,
+      "CpuMsPerSecond": 69.566,
+      "MillionCyclesPerSecond": 169.105
+    }
+  ],
+  "rust": [
+    {
+      "PrivateMiB": 41.957,
+      "WorkingSetMiB": 77.27,
+      "CpuMsPerSecond": 1.288,
+      "MillionCyclesPerSecond": 11.518
+    },
+    {
+      "PrivateMiB": 42.031,
+      "WorkingSetMiB": 77.27,
+      "CpuMsPerSecond": 2.57,
+      "MillionCyclesPerSecond": 13.582
+    },
+    {
+      "PrivateMiB": 42.02,
+      "WorkingSetMiB": 77.266,
+      "CpuMsPerSecond": 9.014,
+      "MillionCyclesPerSecond": 10.778
+    },
+    {
+      "PrivateMiB": 41.969,
+      "WorkingSetMiB": 77.242,
+      "CpuMsPerSecond": 1.284,
+      "MillionCyclesPerSecond": 11.577
+    },
+    {
+      "PrivateMiB": 42.016,
+      "WorkingSetMiB": 77.211,
+      "CpuMsPerSecond": 2.564,
+      "MillionCyclesPerSecond": 12.436
+    }
+  ],
+  "medians_and_ranges": {
+    "original": {
+      "PrivateMiB": {
+        "Median": 275.896,
+        "Min": 274.695,
+        "Max": 279.779
+      },
+      "WorkingSetMiB": {
+        "Median": 332.375,
+        "Min": 330.902,
+        "Max": 333.977
+      },
+      "CpuMsPerSecond": {
+        "Median": 62.884,
+        "Min": 6.455,
+        "Max": 113.376
+      },
+      "MillionCyclesPerSecond": {
+        "Median": 168.925,
+        "Min": 161.749,
+        "Max": 178.57
+      }
+    },
+    "rust": {
+      "PrivateMiB": {
+        "Median": 42.016,
+        "Min": 41.957,
+        "Max": 42.031
+      },
+      "WorkingSetMiB": {
+        "Median": 77.266,
+        "Min": 77.211,
+        "Max": 77.27
+      },
+      "CpuMsPerSecond": {
+        "Median": 2.564,
+        "Min": 1.284,
+        "Max": 9.014
+      },
+      "MillionCyclesPerSecond": {
+        "Median": 11.577,
+        "Min": 10.778,
+        "Max": 13.582
+      }
+    }
+  }
+}
