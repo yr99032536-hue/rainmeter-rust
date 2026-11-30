@@ -1,14 +1,24 @@
 # Rainmeter Rust
 
-Rainmeter는 Windows 바탕화면에 시계, 달력, 앱 바로가기, 음악 재생 정보 같은 위젯을 올려두는 프로그램입니다. Rainmeter에서는 위젯의 모양과 동작을 정한 파일 묶음을 **스킨**이라고 부릅니다. [Rainmeter 공식 사이트](https://www.rainmeter.net/)
+Rainmeter는 Windows 바탕화면을 꾸미는 오픈소스 프로그램입니다. 화면 한쪽에 날짜와 시계를 띄우고, 자주 쓰는 앱이나 웹사이트를 아이콘 한 번으로 열 수 있습니다. 음악에 맞춰 움직이는 막대나 CPU·메모리 사용량도 표시할 수 있습니다. Windows에 로그인한 뒤에도 이런 위젯을 원하는 자리에 띄워 두고 씁니다.
 
-**Rainmeter Rust**는 이런 스킨을 Windows x64에서 실행하는 독립 Rust 프로젝트입니다. 이미 꾸민 바탕화면을 최대한 그대로 쓰면서, 늘 켜 두는 위젯에 드는 메모리와 CPU 사용량을 줄이기 위해 만들었습니다. 기존 Rainmeter 설정을 그대로 불러오거나, ZIP에 들어 있는 예제 위젯으로 먼저 써볼 수 있습니다.
+**Rainmeter Rust**는 그 스킨을 Windows x64에서 실행하기 위해 Rust로 만든 독립 프로젝트입니다. 이미 꾸며 둔 바탕화면을 가능한 한 그대로 쓰면서, 계속 켜 두는 위젯의 메모리와 CPU 사용량을 줄이는 데 초점을 뒀습니다. 기존 Rainmeter의 스킨과 설정 파일을 읽어 배치를 불러옵니다.
 
 [Windows x64 다운로드](https://github.com/yr99032536-hue/rainmeter-rust/releases/latest)
 
-![Rainmeter Rust에서 예제 스킨을 실행한 화면. 짙은 배경 위에 시계와 갱신 횟수, 녹색 막대가 표시된다.](docs/images/widget-preview.png)
+## 실제로 사용 중인 스킨 12개
 
-*배포본으로 실행한 예제 스킨입니다. 시계와 갱신 횟수가 매초 바뀝니다.*
+![Rainmeter Rust에서 실행 중인 BigSur와 Frieren 스킨 12개. 날짜와 시계, 앱·웹 바로가기 7개, 독, 런처 버튼, 음악 플레이어, 오디오 시각화가 원래 배치에 표시된다.](docs/images/active-skins.png)
+
+*평소 사용하던 BigSur와 Frieren 스킨을 실행 중에 캡처했습니다. 각 위젯의 위치를 유지하고, 바탕화면 배경과 작업 표시줄은 제외했습니다. 개인 바로가기와 음악 재생 정보는 가렸습니다. 오른쪽의 오디오 시각화는 짧은 테스트 음에 반응한 모습입니다.*
+
+## Rainmeter에서 스킨은 어떻게 동작하나요?
+
+Rainmeter에서 **스킨**은 위젯의 모양과 동작을 정한 설정입니다. 보통 `.ini` 파일이 중심이고, 필요한 아이콘·이미지·글꼴이 함께 들어 있습니다. 원본 Rainmeter에서는 작업 표시줄 알림 영역의 Rainmeter 아이콘에서 **관리(Manage)**를 열고 스킨을 불러옵니다. 바탕화면에 나타난 위젯을 원하는 곳으로 끌어 놓을 수 있습니다. [Rainmeter 관리 창 안내](https://docs.rainmeter.net/manual/user-interface/manage/)
+
+시계 스킨을 예로 들면, **Measure**가 현재 시간을 읽고 **Meter**가 그 시간을 글자로 그립니다. 바로가기 스킨의 Meter는 아이콘을 그리고, 클릭 동작은 등록한 앱이나 웹 주소를 엽니다. 오디오 시각화 스킨은 AudioLevel 플러그인에서 소리 크기를 받아 막대를 그립니다. 여러 스킨이 같은 색이나 글꼴을 사용한다면, 공통 설정을 한 파일에 두고 `@Include`로 불러올 수 있습니다. [값을 읽는 Measure](https://docs.rainmeter.net/manual/measures/) · [화면을 그리는 Meter](https://docs.rainmeter.net/manual/meters/)
+
+Rust 버전에서는 `--skin`으로 스킨 하나를 열거나 `--profile`에 기존 `Rainmeter.ini`를 지정해 사용하던 구성을 한 번에 불러옵니다. `Rainmeter.ini`에는 어떤 스킨이 켜져 있는지와 각 스킨의 위치가 들어 있습니다. 예를 들어 위 화면의 날짜, 바로가기, 음악 위젯은 각자 다른 스킨이지만, 프로필 하나로 함께 시작합니다. 지원 범위와 실행 명령은 아래에 정리했습니다.
 
 ## 원본보다 얼마나 적게 쓰나요?
 
@@ -31,11 +41,13 @@ Rainmeter는 Windows 바탕화면에 시계, 달력, 앱 바로가기, 음악 �
 
 1. 최신 릴리스에서 이름이 `windows-x64.zip`으로 끝나는 파일을 받아 새 폴더에 풉니다. [다운로드 페이지](https://github.com/yr99032536-hue/rainmeter-rust/releases/latest)
 2. 압축을 푼 폴더에서 PowerShell을 엽니다. `rainmeter-rust.exe`와 `Rainmeter.dll`은 같은 폴더에 둡니다.
-3. 아래 명령을 실행합니다. 바탕화면에 위 그림과 같은 시계, 갱신 횟수, 막대가 나타납니다.
+3. 아래 명령을 실행합니다. 바탕화면에 시계, 갱신 횟수, 막대가 나타납니다.
 
 ```powershell
 .\rainmeter-rust.exe --skin .\bench\Parity.ini
 ```
+
+![ZIP에 포함된 예제 위젯. 시계, 갱신 횟수, 녹색 막대가 표시된다.](docs/images/widget-preview.png)
 
 ## 쓰던 Rainmeter 스킨 불러오기
 
