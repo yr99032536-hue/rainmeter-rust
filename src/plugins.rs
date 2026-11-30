@@ -5,14 +5,13 @@ use abi::{BRIDGE_VERSION, MeasureBridge, MeasureCalls, SkinBridge};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, c_void};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -51,7 +50,7 @@ pub struct PluginHost {
     skin_bridge: Rc<SkinBridge>,
     dirs: Vec<PathBuf>,
     bridge_library: RefCell<Option<Rc<Module>>>,
-    modules: RefCell<HashMap<PathBuf, Rc<Module>>>,
+    modules: RefCell<HashMap<PathBuf, Option<Rc<Module>>>>,
 }
 
 struct HostSkin {
@@ -142,7 +141,7 @@ impl PluginHost {
         plugin_name: &str,
         measure_name: &str,
         max: f64,
-    ) -> Result<PluginMeasure, String> {
+    ) -> Result<Option<PluginMeasure>, String> {
         if !cfg!(target_arch = "x86_64") {
             return Err("Rainmeter SDK plugin support requires Windows x64".into());
         }
@@ -180,16 +179,20 @@ impl PluginHost {
         let bridge_library = self.bridge_library()?;
         let mut modules = self.modules.borrow_mut();
         let module = match modules.get(&path) {
-            Some(module) => Rc::clone(module),
+            Some(Some(module)) => Rc::clone(module),
+            Some(None) => return Ok(None),
             None => {
                 if filename
                     .as_os_str()
                     .eq_ignore_ascii_case("WebNowPlaying.dll")
+                    && let Err(error) = check_web_now_playing_listener()
                 {
-                    check_web_now_playing_listener()?;
+                    eprintln!("{error}");
+                    modules.insert(path, None);
+                    return Ok(None);
                 }
                 let module = Rc::new(Module::load(&path)?);
-                modules.insert(path, Rc::clone(&module));
+                modules.insert(path, Some(Rc::clone(&module)));
                 module
             }
         };
@@ -230,7 +233,7 @@ impl PluginHost {
             if easy_blur {
                 BLUR_IMAGES_PENDING.set(true);
             }
-            Ok(PluginMeasure {
+            Ok(Some(PluginMeasure {
                 _plugin: module,
                 _bridge_library: bridge_library,
                 _skin_bridge: Rc::clone(&self.skin_bridge),
@@ -243,7 +246,7 @@ impl PluginHost {
                 finalize,
                 easy_blur,
                 max,
-            })
+            }))
         }
     }
 
@@ -277,12 +280,13 @@ fn check_web_now_playing_listener() -> Result<(), String> {
     // SAFETY: The name is NUL-terminated. A non-null handle here refers to this process only.
     let loaded_here = unsafe { !GetModuleHandleW(name.as_ptr()).is_null() };
     let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, 8974));
-    if !loaded_here && TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_ok() {
-        return Err(format!(
-            "WebNowPlaying cannot start its extension listener while {endpoint} is already listening"
-        ));
+    if loaded_here {
+        return Ok(());
     }
-    Ok(())
+    // A Windows port exclusion blocks binding without accepting TCP connections.
+    TcpListener::bind(endpoint).map(drop).map_err(|error| {
+        format!("WebNowPlaying cannot use its extension port {endpoint}: {error}")
+    })
 }
 
 impl PluginMeasure {

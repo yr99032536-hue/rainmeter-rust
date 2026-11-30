@@ -730,9 +730,11 @@ impl Skin {
         host.set_window(window);
         for measure in &mut self.measures {
             if let MeasureKind::Plugin { name, instance, .. } = &mut measure.kind {
-                let plugin = host.load(name, &measure.name, 0.0).map_err(|error| {
+                let Some(plugin) = host.load(name, &measure.name, 0.0).map_err(|error| {
                     format!("{} [{}] {error}", config.path.display(), measure.name)
-                })?;
+                })? else {
+                    continue;
+                };
                 measure.max = configured_plugin_max(
                     measure.max_explicit.then_some(measure.max),
                     plugin.max(),
