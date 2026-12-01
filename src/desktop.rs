@@ -1,3 +1,4 @@
+mod administration;
 use crate::layered::AlphaSurface;
 use crate::settings_watch::{DirectoryWatch, FileStamp};
 use crate::skin::{
@@ -119,6 +120,18 @@ impl Options {
                     }
                 }
             }
+        }
+        if skin.is_none() && profile.is_none() && std::env::args_os().len() == 1 {
+            let path = crate::controller::default_profile()?;
+            if let Some(dir) = path.parent() {
+                plugin_dirs.push(dir.join("Plugins"));
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                plugin_dirs.push(dir.join("Plugins"));
+            }
+            profile = Some(path);
         }
         if skin.is_some() == profile.is_some() {
             return Err(
@@ -434,46 +447,25 @@ impl Runtime<'_> {
                     }
                 }
             }
-            SkinEffect::Open(command) if input => {
-                let folder = states[index].skin.folder.clone();
-                let config = self.config(&selection);
-                if config.as_deref().is_some_and(|config| {
-                    config
-                        .to_ascii_lowercase()
-                        .starts_with("bigsur\\shortcuts\\")
-                }) && helper_arguments(&command, "GetIcon.exe").is_some()
-                {
-                    if let Some(path) = crate::program_picker::pick(source)? {
-                        let variables = folder.join("UserVariables.inc");
-                        crate::program_picker::save_icon(&path, &folder.join("Icon.png"))?;
-                        write_ini(
-                            &variables,
-                            "Variables",
-                            "PanelAction",
-                            &path.to_string_lossy(),
-                        )?;
-                        write_ini(
-                            &variables,
-                            "Variables",
-                            "PanelName",
-                            &path.file_stem().unwrap_or_default().to_string_lossy(),
-                        )?;
-                        write_ini(&variables, "Variables", "IconLocation", "Icon.png")?;
-                        if states[index].window == source {
-                            self.refresh(states, index, trace)?;
-                        }
-                    }
-                } else if config
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("BigSur"))
-                    && let Some(arguments) = helper_arguments(&command, "Align.exe")
-                {
-                    self.bigsur_layout(states, index, arguments, trace)?;
-                } else {
-                    crate::external_open::open(&command, &folder, source)?;
+            SkinEffect::Application(verb, mut args) => {
+                if verb == "!editskin" && args.is_empty() {
+                    args.push(self.config(&selection).unwrap_or_default());
                 }
+                if verb == "!setwallpaper"
+                    && let Some(file) = args.first_mut()
+                {
+                    *file = states[index]
+                        .skin
+                        .folder
+                        .join(&*file)
+                        .to_string_lossy()
+                        .into_owned();
+                }
+                crate::controller::enqueue(crate::controller::Event::Application(verb, args));
             }
-            SkinEffect::Open(_) => {}
+            SkinEffect::Open(command) => {
+                crate::external_open::open(&command, &states[index].skin.folder, source)?;
+            }
             SkinEffect::Menu(custom) if input => {
                 let items: Vec<_> = states[index]
                     .skin
@@ -612,7 +604,12 @@ impl Runtime<'_> {
                     .is_some_and(|root| canonical.starts_with(root));
                 let current_file = std::fs::canonicalize(&selection.path)
                     .is_ok_and(|current| current == canonical);
-                if (within_root || current_file)
+                let within_settings = self
+                    .profile
+                    .and_then(Path::parent)
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                    .is_some_and(|p| canonical.starts_with(p));
+                if (within_root || within_settings || current_file)
                     && path.extension().is_some_and(|ext| {
                         ext.eq_ignore_ascii_case("ini") || ext.eq_ignore_ascii_case("inc")
                     })
@@ -720,97 +717,6 @@ impl Runtime<'_> {
         }
     }
 
-    fn bigsur_layout(
-        &self,
-        states: &mut Vec<Box<WindowState>>,
-        source: usize,
-        args: &str,
-        trace: &mut Option<File>,
-    ) -> Result<(), String> {
-        let root = self.root.ok_or("BigSur settings need a skins root")?;
-        let profile = self.profile.ok_or("BigSur settings need a profile")?;
-        let settings = root.join("BigSur").join("@Resources").join("Global.inc");
-        let mode = args.split_whitespace().next().unwrap_or("");
-        if mode.eq_ignore_ascii_case("LockUnlockPanels") {
-            let draggable = crate::bigsur_layout::next_draggable(&read_ini(
-                &settings,
-                "Variables",
-                "Draggable",
-            )?);
-            let value = if draggable { "1" } else { "0" };
-            write_ini(&settings, "Variables", "Draggable", value)?;
-            let launcher_ini = &states[source].selection.path;
-            write_ini(
-                launcher_ini,
-                "Rainmeter",
-                "ContextTitle6",
-                if draggable { "#Lock#" } else { "#Unlock#" },
-            )?;
-            for state in states.iter_mut().filter(|state| !state.window.is_null()) {
-                if let Some(config) = self.config(&state.selection) {
-                    write_ini(profile, &config, "Draggable", value)?;
-                    state.draggable = draggable;
-                    state.selection.draggable = draggable;
-                }
-            }
-            return self.refresh(states, source, trace);
-        }
-        if !mode.eq_ignore_ascii_case("Align") {
-            return Err("Unknown BigSur alignment command".into());
-        }
-        let mut numbers = args.split_whitespace().rev().take(3).map(|value| {
-            value
-                .trim_matches('"')
-                .parse::<f64>()
-                .map_err(|_| "Invalid BigSur alignment coordinate")
-        });
-        let mut coordinate = || {
-            numbers
-                .next()
-                .ok_or("Missing BigSur alignment coordinate")?
-        };
-        let (anchor, x, y) = (coordinate()?, coordinate()?, coordinate()?);
-        let (scale, desktop_width) = (
-            read_ini(&settings, "Variables", "ScaleDpi")?
-                .parse()
-                .unwrap_or(1.0),
-            unsafe { GetSystemMetrics(SM_CXSCREEN) },
-        );
-        let panels: Vec<_> = states
-            .iter()
-            .enumerate()
-            .filter_map(|(index, state)| {
-                (!state.window.is_null())
-                    .then(|| (index, self.config(&state.selection)))?
-                    .1
-                    .map(|config| (index, config, state.selection.active_index().unwrap_or(0)))
-            })
-            .collect();
-        let input: Vec<_> = panels
-            .iter()
-            .map(|(index, name, active)| (*index, name.as_str(), *active))
-            .collect();
-        for (index, x, y) in crate::bigsur_layout::align(
-            &input,
-            crate::bigsur_layout::AlignOptions {
-                scale,
-                desktop_width,
-                x,
-                y,
-                anchor,
-            },
-        ) {
-            let state = &mut states[index];
-            move_window(state.window, x, y);
-            (state.selection.x, state.selection.y) = (x, y);
-            if let Some(config) = self.config(&state.selection) {
-                write_ini(profile, &config, "WindowX", &x.to_string())?;
-                write_ini(profile, &config, "WindowY", &y.to_string())?;
-            }
-        }
-        Ok(())
-    }
-
     fn find_target(
         &self,
         states: &[Box<WindowState>],
@@ -833,14 +739,6 @@ impl Runtime<'_> {
             .map(|(index, _)| index)
             .collect()
     }
-}
-
-fn helper_arguments<'a>(command: &'a str, exe: &str) -> Option<&'a str> {
-    let (file, args) = command.trim_start().strip_prefix('"')?.split_once('"')?;
-    Path::new(file)
-        .file_name()?
-        .eq_ignore_ascii_case(exe)
-        .then_some(args.trim_start())
 }
 
 fn read_ini(file: &Path, section: &str, key: &str) -> Result<String, String> {
@@ -1065,7 +963,19 @@ impl WindowState {
 }
 
 pub fn run() -> Result<(), String> {
+    if crate::controller::send_if_command()? {
+        return Ok(());
+    }
     let options = Options::from_args()?;
+    if let Some(profile) = &options.profile {
+        // This runs at startup, before creating any worker threads. Helpers inherit their owning profile.
+        unsafe {
+            std::env::set_var(
+                "RAINMETER_RUST_PROFILE",
+                std::path::absolute(profile).map_err(|e| e.to_string())?,
+            );
+        }
+    }
     let mut trace = options
         .trace
         .map(File::create_new)
@@ -1099,7 +1009,9 @@ pub fn run() -> Result<(), String> {
             snap_edges: false,
             keep_on_screen: false,
             settings_dir: None,
-            program_dir: None,
+            program_dir: std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf)),
         };
         (options.skins_root, vec![selection], Vec::new())
     };
@@ -1130,7 +1042,7 @@ pub fn run() -> Result<(), String> {
             }
         }
     }
-    if prepared.is_empty() {
+    if prepared.is_empty() && (!using_profile || !errors.is_empty()) {
         return Err(errors.join("\n"));
     }
     if options.check {
@@ -1164,6 +1076,19 @@ pub fn run() -> Result<(), String> {
         };
     }
     let _com = ComApartment::initialize()?;
+    let control = profile_path
+        .as_deref()
+        .map(|profile| {
+            crate::controller::Controller::new(
+                profile,
+                read_ini(profile, "Rainmeter", "TrayIcon").unwrap_or_default() != "0",
+            )
+        })
+        .transpose()?;
+    let mut administration = administration::Administration::new(profile_path.as_deref());
+    if let Some(controller) = &control {
+        controller.game_timer(administration.monitor_games());
+    }
     let watch_root = root
         .as_deref()
         .map(Path::to_path_buf)
@@ -1226,13 +1151,28 @@ pub fn run() -> Result<(), String> {
                     errors.push(format!("{}: {error}", path.display()));
                 }
             }
-            if states.is_empty() {
+            if states.is_empty() && (!using_profile || !errors.is_empty()) {
                 return Err(errors.join("\n"));
             }
             runtime.dispatch(&mut states, &mut profile_trace);
             let mut message = std::mem::zeroed();
             let mut reload_at: Option<std::time::Instant> = None;
-            'messages: while count.get() != 0 {
+            'messages: while count.get() != 0 || control.is_some() {
+                for event in crate::controller::take() {
+                    if let Err(error) = administration.handle(
+                        event,
+                        &runtime,
+                        &mut states,
+                        &mut profile_trace,
+                        control.as_ref(),
+                    ) {
+                        eprintln!("{error}");
+                        if let Some(path) = runtime.profile {
+                            log_skin_error(path, &error);
+                        }
+                    }
+                    runtime.dispatch(&mut states, &mut profile_trace);
+                }
                 let now = std::time::Instant::now();
                 if reload_at.is_some_and(|when| when <= now) {
                     reload_at = None;
@@ -2344,7 +2284,7 @@ fn color_ref([r, g, b, _]: [u8; 4]) -> u32 {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
 }
 
-fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+pub(crate) fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value
         .as_ref()
         .encode_wide()

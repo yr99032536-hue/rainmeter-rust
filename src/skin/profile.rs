@@ -67,9 +67,6 @@ impl Profile {
                 Err(error) => errors.push(format!("[{}] {error}", section.name)),
             }
         }
-        if selections.is_empty() && errors.is_empty() {
-            return Err("Profile has no active skins".into());
-        }
         Ok(Self {
             root,
             selections,
@@ -79,7 +76,7 @@ impl Profile {
 }
 
 impl Selection {
-    fn from_options(
+    pub(crate) fn from_options(
         path: PathBuf,
         settings_dir: Option<PathBuf>,
         options: &super::Options,
@@ -98,8 +95,9 @@ impl Selection {
             snap_edges: option(options, "snapedges", "1") != "0",
             keep_on_screen: option(options, "keeponscreen", "1") != "0",
             settings_dir,
-            program_dir: std::env::var_os("ProgramFiles")
-                .map(|programs| PathBuf::from(programs).join("Rainmeter")),
+            program_dir: std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf)),
         })
     }
 

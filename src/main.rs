@@ -3,7 +3,7 @@
 #[cfg(windows)]
 mod accurate_text;
 #[cfg(windows)]
-mod bigsur_layout;
+mod controller;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
@@ -20,8 +20,6 @@ mod managed_memory;
 mod media_session;
 #[cfg(windows)]
 mod plugins;
-#[cfg(windows)]
-mod program_picker;
 #[cfg(windows)]
 mod settings_watch;
 #[cfg(windows)]

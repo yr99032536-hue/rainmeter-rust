@@ -1,9 +1,9 @@
-pub(super) enum Command {
+pub(crate) enum Command {
     Bang(Vec<String>),
     Open(String),
 }
 
-pub(super) fn commands(action: &str) -> Vec<Command> {
+pub(crate) fn commands(action: &str) -> Vec<Command> {
     let action = action.trim();
     let has_execute_prefix = action
         .get(..8)

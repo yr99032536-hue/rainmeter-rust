@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SystemParametersInfoW,
 };
 
-mod actions;
+pub(crate) mod actions;
 mod clock;
 mod conditions;
 mod dynamic;
@@ -79,6 +79,7 @@ pub enum SkinEffect {
     Delay(u32, DelayedActions),
     EmptyRecycleBin(bool),
     Open(String),
+    Application(String, Vec<String>),
     Menu(bool),
     GroupFade(String),
     Show,
@@ -636,6 +637,20 @@ impl Skin {
             );
         }
         if let Some(program) = &selection.program_dir {
+            if let Some(std::path::Component::Prefix(drive)) = program.components().next() {
+                builtins.insert(
+                    "programdrive".into(),
+                    drive.as_os_str().to_string_lossy().into_owned(),
+                );
+            }
+            builtins.insert(
+                "pluginspath".into(),
+                program
+                    .join("Plugins")
+                    .join("")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             builtins.insert(
                 "programpath".into(),
                 program.join("").to_string_lossy().into_owned(),
@@ -1232,6 +1247,15 @@ impl Skin {
                 arguments
             };
             match (command.as_str(), arguments) {
+                (
+                    "!manage" | "!about" | "!traymenu" | "!loadlayout" | "!refreshapp" | "!quit"
+                    | "!editskin" | "!log" | "!setwallpaper",
+                    _,
+                ) => {
+                    changes
+                        .effects
+                        .push(SkinEffect::Application(command.clone(), arguments.to_vec()));
+                }
                 ("!delay", [interval]) => {
                     if let Ok(ms) = parse_number(interval)
                         && ms >= 1.0
