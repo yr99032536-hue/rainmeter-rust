@@ -839,7 +839,7 @@ impl Runtime<'_> {
     }
 }
 
-fn read_ini(file: &Path, section: &str, key: &str) -> Result<String, String> {
+pub(crate) fn read_ini(file: &Path, section: &str, key: &str) -> Result<String, String> {
     let absolute = std::path::absolute(file).map_err(|err| err.to_string())?;
     let (file, section, key) = (wide(absolute), wide(section), wide(key));
     let mut value = vec![0u16; 4096];

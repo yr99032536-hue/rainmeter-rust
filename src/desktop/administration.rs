@@ -207,6 +207,7 @@ impl Administration {
         match verb {
             "!quit" => unsafe { PostQuitMessage(0) },
             "!traymenu" => controller::tray_menu(),
+            "!resetstats" => crate::skin::reset_network_stats(),
             "!manage" => self.manager(rt, states),
             "!about" => {
                 let mut snapshot = format!("Rainmeter Rust {}\r\n\r\n", env!("CARGO_PKG_VERSION"));

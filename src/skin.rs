@@ -603,6 +603,8 @@ impl Skin {
         let path = &selection.path;
         let mut builtins = Options::new();
         display_variables(&mut builtins, selection);
+        let editor=selection.settings_dir.as_ref().and_then(|dir|crate::desktop::read_ini(&dir.join("Rainmeter.ini"),"Rainmeter","ConfigEditor").ok()).filter(|s|!s.is_empty()).unwrap_or_else(||"notepad.exe".into());
+        builtins.insert("configeditor".into(),editor);
         if let Some(settings) = &selection.settings_dir {
             builtins.insert(
                 "settingspath".into(),
@@ -1274,7 +1276,7 @@ impl Skin {
             match (command.as_str(), arguments) {
                 (
                     "!manage" | "!about" | "!traymenu" | "!loadlayout" | "!refreshapp" | "!quit"
-                    | "!editskin" | "!log" | "!setwallpaper",
+                    | "!editskin" | "!log" | "!resetstats" | "!setwallpaper",
                     _,
                 ) => {
                     changes
@@ -2181,31 +2183,42 @@ fn write_pieces(
 }
 
 fn display_variables(variables: &mut Options, selection: &Selection) {
-    // SAFETY: SystemParametersInfoW writes a RECT through the supplied pointer.
-    let (width, height, work) = unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
-        let mut work = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-        };
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
-        (width, height, work)
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn collect(h:HMONITOR,_:HDC,_:*mut RECT,data:isize)->i32 {
+        let out=unsafe { &mut *(data as *mut Vec<MONITORINFOEXW>) };
+        let mut info:MONITORINFOEXW=unsafe{std::mem::zeroed()};
+        info.monitorInfo.cbSize=std::mem::size_of_val(&info) as u32;
+        if unsafe{GetMonitorInfoW(h, &mut info.monitorInfo)} != 0{out.push(info);}
+        1
+    }
+    let mut displays:Vec<MONITORINFOEXW>=Vec::new();
+    unsafe {EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(collect), &mut displays as *mut _ as isize);}
+    let mut values=|prefix:&str, suffix:&str, area:&RECT|{
+        for (axis,v) in [("x",area.left),("y",area.top),("width",area.right-area.left),("height",area.bottom-area.top)]{
+            variables.insert(format!("{prefix}{axis}{suffix}"),v.to_string());
+        }
     };
-    variables.extend(
-        [
-            ("screenareawidth", width),
-            ("screenareaheight", height),
-            ("workareawidth", work.right - work.left),
-            ("workareaheight", work.bottom - work.top),
-            ("currentconfigx", selection.x),
-            ("currentconfigy", selection.y),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.into(), value.to_string())),
-    );
+    let mut current=None;
+    let mut primary=None;
+    for (ordinal,display) in displays.iter().enumerate(){
+        let info=&display.monitorInfo;
+        let n=display.szDevice.iter().position(|c|*c==0).unwrap_or(display.szDevice.len());
+        let name=String::from_utf16_lossy(&display.szDevice[..n]);
+        let suffix=format!("@{}",name.to_uppercase().rsplit_once("DISPLAY").and_then(|(_,id)|id.parse::<usize>().ok()).unwrap_or(ordinal+1));
+        values("screenarea",&suffix,&info.rcMonitor);values("workarea",&suffix,&info.rcWork);
+        if info.dwFlags & MONITORINFOF_PRIMARY!=0{
+            values("pscreenarea","",&info.rcMonitor);values("pworkarea","",&info.rcWork);primary=Some(info);
+        }
+        if (info.rcMonitor.left..info.rcMonitor.right).contains(&selection.x) && (info.rcMonitor.top..info.rcMonitor.bottom).contains(&selection.y){current=Some(info);}
+    }
+    if let Some(info)=current.or(primary){values("screenarea","",&info.rcMonitor);values("workarea","",&info.rcWork);}
+    unsafe{
+        let x=GetSystemMetrics(SM_XVIRTUALSCREEN);let y=GetSystemMetrics(SM_YVIRTUALSCREEN);
+        values("vscreenarea","",&RECT{left:x,top:y,right:x+GetSystemMetrics(SM_CXVIRTUALSCREEN),bottom:y+GetSystemMetrics(SM_CYVIRTUALSCREEN)});
+    }
+    variables.insert("currentconfigx".into(),selection.x.to_string());
+    variables.insert("currentconfigy".into(),selection.y.to_string());
 }
 
 impl Measure {
