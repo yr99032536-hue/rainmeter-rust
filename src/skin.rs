@@ -3436,6 +3436,7 @@ fn compile_pieces(
 }
 
 pub struct ShapeLayer {
+    pub path: Option<crate::shape::VectorPath>,
     pub rectangle: [i32; 4],
     pub outline: crate::shape::Outline,
     pub fill: Paint,
@@ -3460,28 +3461,44 @@ fn read_shape(options: &Options, raw: &str) -> Result<ShapeLayer, String> {
     let Some((kind, coordinates)) = rectangle.split_once(char::is_whitespace) else {
         return Err("expected Shape=Rectangle X,Y,W,H".into());
     };
-    let coordinates: Vec<f64> = coordinates
-        .split(',')
-        .map(|value| parse_number(value.trim()))
-        .collect::<Result<_, _>>()?;
-    let (geometry, outline) = match (kind.to_ascii_lowercase().as_str(), coordinates.as_slice()) {
-        ("rectangle", [x, y, w, h, rest @ ..]) if rest.len() <= 2 => (
-            [*x, *y, *w, *h],
-            crate::shape::Outline::Rectangle(rest.first().copied().unwrap_or(0.0) as f32),
-        ),
-        ("ellipse", [cx, cy, rx, rest @ ..]) if rest.len() <= 1 => {
-            let ry = rest.first().unwrap_or(rx);
-            (
-                [cx - rx, cy - ry, 2.0 * rx, 2.0 * ry],
-                crate::shape::Outline::Ellipse,
-            )
+    let kind = kind.to_ascii_lowercase();
+    let mut path = None;
+    let mut filled = true;
+    let (mut rectangle, outline) = if matches!(kind.as_str(), "rectangle" | "ellipse") {
+        let v = crate::shape::coordinates(coordinates)?;
+        match (kind.as_str(), v.as_slice()) {
+            ("rectangle", [x, y, w, h, rest @ ..]) if rest.len() <= 2 => (
+                [*x, *y, *w, *h].map(|a| a.round() as i32),
+                crate::shape::Outline::Rectangle(rest.first().copied().unwrap_or(0.)),
+            ),
+            ("ellipse", [cx, cy, rx, rest @ ..]) if rest.len() <= 1 => {
+                let ry = rest.first().copied().unwrap_or(*rx);
+                (
+                    [cx - rx, cy - ry, 2. * rx, 2. * ry].map(|a| a.round() as i32),
+                    crate::shape::Outline::Ellipse,
+                )
+            }
+            _ => return Err(format!("invalid Shape={rectangle}")),
         }
-        _ => return Err(format!("unsupported Shape={rectangle}")),
+    } else {
+        let definition = if matches!(kind.as_str(), "path" | "path1") {
+            options
+                .get(&coordinates.trim().to_ascii_lowercase())
+                .ok_or_else(|| format!("missing shape path {coordinates}"))?
+        } else {
+            coordinates
+        };
+        let (custom, closed) = crate::shape::VectorPath::parse(&kind, definition)?;
+        filled = closed;
+        let bounds = custom.bounds();
+        path = Some(custom);
+        (bounds, crate::shape::Outline::Rectangle(0.0))
     };
-    let rectangle = geometry.map(|n| n.round() as i32);
-    let mut fill = Paint::Solid([255, 255, 255, 255]);
+    let mut transforms = Vec::new();
+    let mut order = Vec::new();
+    let mut fill = Paint::Solid(if filled { [255; 4] } else { [0; 4] });
     let mut stroke = Paint::Solid([0, 0, 0, 255]);
-    let mut stroke_width = 0.0;
+    let mut stroke_width = if path.is_some() { 1.0 } else { 0.0 };
     for part in parts {
         let words = part.to_ascii_lowercase();
         if let Some(value) = words
@@ -3499,15 +3516,48 @@ fn read_shape(options: &Options, raw: &str) -> Result<ShapeLayer, String> {
             .or_else(|| words.strip_prefix("strokecolor "))
         {
             stroke = Paint::Solid(parse_color(value.trim())?);
-        } else if let Some(name) = words.strip_prefix("fill lineargradient ") {
+        } else if let Some((key, value)) = words.split_once(' ')
+            && matches!(key, "scale" | "rotate" | "skew" | "offset")
+        {
+            transforms.push((key.to_owned(), crate::shape::coordinates(value)?));
+        } else if let Some(value) = words.strip_prefix("transformorder ") {
+            order = value.split(',').map(|k| k.trim().to_owned()).collect();
+        } else if let Some(name) = words
+            .strip_prefix("fill radialgradient ")
+            .or_else(|| words.strip_prefix("fill radialgradient1 "))
+        {
+            fill = read_radial(options, name.trim())?;
+        } else if let Some(name) = words
+            .strip_prefix("stroke radialgradient ")
+            .or_else(|| words.strip_prefix("stroke radialgradient1 "))
+        {
+            stroke = read_radial(options, name.trim())?;
+        } else if let Some(name) = words
+            .strip_prefix("fill lineargradient ")
+            .or_else(|| words.strip_prefix("fill lineargradient1 "))
+        {
             fill = read_gradient(options, name.trim())?;
-        } else if let Some(name) = words.strip_prefix("stroke lineargradient ") {
+        } else if let Some(name) = words
+            .strip_prefix("stroke lineargradient ")
+            .or_else(|| words.strip_prefix("stroke lineargradient1 "))
+        {
             stroke = read_gradient(options, name.trim())?;
         } else if !part.is_empty() {
             return Err(format!("unsupported rectangle modifier {part:?}"));
         }
     }
+    if !transforms.is_empty() {
+        let mut v = if let Some(v) = path {
+            v
+        } else {
+            crate::shape::VectorPath::outline(rectangle, outline)?
+        };
+        v.transform(&transforms, &order)?;
+        rectangle = v.bounds();
+        path = Some(v);
+    }
     Ok(ShapeLayer {
+        path,
         rectangle,
         outline,
         fill,
@@ -3515,6 +3565,40 @@ fn read_shape(options: &Options, raw: &str) -> Result<ShapeLayer, String> {
     })
 }
 
+fn read_radial(options: &Options, name: &str) -> Result<Paint, String> {
+    let raw = options
+        .get(name)
+        .ok_or_else(|| format!("missing radial gradient {name}"))?;
+    let (geom, rest) = raw
+        .split_once('|')
+        .ok_or("radial gradient has no color stops")?;
+    let values = crate::shape::coordinates(geom)?;
+    let center = values
+        .first_chunk::<2>()
+        .copied()
+        .ok_or("radial gradient requires center coordinates")?;
+    let offset = values.get(2..4).map_or([0.; 2], |v| [v[0], v[1]]);
+    let radius = values.get(4..6).map(|v| [v[0], v[1]]);
+    let mut stops = Vec::new();
+    for part in rest.split('|') {
+        let (color, where_) = part
+            .split_once(';')
+            .ok_or("expected gradient color ; position")?;
+        stops.push((
+            parse_number(where_.trim())? as f32,
+            parse_color(color.trim())?,
+        ));
+    }
+    if stops.len() == 1 {
+        stops.push((if stops[0].0 < 0.5 { 1. } else { 0. }, [0; 4]));
+    }
+    Ok(Paint::Radial {
+        center,
+        offset,
+        radius,
+        stops,
+    })
+}
 fn read_gradient(options: &Options, name: &str) -> Result<Paint, String> {
     let value = options
         .get(name)

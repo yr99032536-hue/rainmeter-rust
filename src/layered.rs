@@ -362,6 +362,17 @@ mod tests {
     }
 
     #[test]
+    fn filled_path_uses_local_coordinates_and_applies_generic_shape_transform() {
+        let skin=Skin::from_ini("[Layer]\nMeter=Shape\nShape=Path Boundary | Fill Color 255,0,0 | StrokeWidth 0 | Offset 10,4\nBoundary=0,0 | LineTo 12,0 | LineTo 12,12 | LineTo 0,12 | ClosePath 1").unwrap();
+        assert_eq!((skin.width, skin.height), (22, 16));
+        let mut surface = AlphaSurface::new(skin.width, skin.height).unwrap();
+        surface.render_skin(&skin);
+        let pixels = surface.black.pixels();
+        assert!(pixels[8 * 22 + 15][2] > 200);
+        assert!(pixels[8 * 22 + 3][2] < 20);
+    }
+
+    #[test]
     fn clock_hand_rotates_about_meter_center_and_keeps_its_image_offset() {
         let path = std::env::temp_dir().join(format!("rr-rotator-{}.bmp", std::process::id()));
         crate::image::test_pixel_bitmap(&path);

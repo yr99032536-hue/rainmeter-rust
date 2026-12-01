@@ -1,4 +1,6 @@
 use std::ptr::{NonNull, null_mut};
+mod vector;
+pub(crate) use vector::{VectorPath, vals as coordinates};
 
 use crate::skin::{MeterKind, Skin, bar_extent};
 use windows_sys::Win32::Foundation::RECT;
@@ -87,6 +89,12 @@ pub(crate) fn draw_bars(dc: gdi::HDC, skin: &Skin) -> Result<(), String> {
 #[derive(Clone, Debug)]
 pub enum Paint {
     Solid([u8; 4]),
+    Radial {
+        center: [f32; 2],
+        offset: [f32; 2],
+        radius: Option<[f32; 2]>,
+        stops: Vec<(f32, [u8; 4])>,
+    },
     Linear {
         angle: f32,
         stops: Vec<(f32, [u8; 4])>,
@@ -249,11 +257,33 @@ fn draw_shape(
     }
     crate::image::start_gdiplus()?;
     let path = RoundedPath::new(rect, outline)?;
+    paint_path(dc, &path, rect, fill, stroke, 0, 0)
+}
+fn paint_path(
+    dc: gdi::HDC,
+    path: &RoundedPath,
+    rect: gdip::RectF,
+    fill: &Paint,
+    stroke: Option<(&Paint, f32)>,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
     // SAFETY: The painter owns the DC throughout the call and no native handles escape it.
     unsafe {
         let graphics = Graphics(output("GdipCreateFromHDC", |graphics| {
             gdip::GdipCreateFromHDC(dc, graphics)
         })?);
+        if x != 0 || y != 0 {
+            check(
+                "GdipTranslateWorldTransform",
+                gdip::GdipTranslateWorldTransform(
+                    graphics.0.as_ptr(),
+                    x as f32,
+                    y as f32,
+                    gdip::MatrixOrderAppend,
+                ),
+            )?;
+        }
         check(
             "GdipSetSmoothingMode",
             gdip::GdipSetSmoothingMode(graphics.0.as_ptr(), gdip::SmoothingModeAntiAlias),
@@ -379,6 +409,12 @@ impl Brush {
         match paint {
             Paint::Solid(color) => Self::solid(*color),
             Paint::Linear { angle, stops } => Self::linear(rect, *angle, stops),
+            Paint::Radial {
+                center,
+                offset,
+                radius,
+                stops,
+            } => Self::radial(rect, *center, *offset, *radius, stops),
         }
     }
 
@@ -392,6 +428,61 @@ impl Brush {
         Ok(Self(brush.cast()))
     }
 
+    fn radial(
+        rect: gdip::RectF,
+        center: [f32; 2],
+        offset: [f32; 2],
+        radius: Option<[f32; 2]>,
+        stops: &[(f32, [u8; 4])],
+    ) -> Result<Self, String> {
+        let stops = clamped_stops(stops);
+        let Some((_, edge)) = stops.last() else {
+            return Self::solid([0; 4]);
+        };
+        let cx = rect.X + rect.Width * 0.5 + center[0];
+        let cy = rect.Y + rect.Height * 0.5 + center[1];
+        let [rx, ry] = radius.unwrap_or([rect.Width * 0.5, rect.Height * 0.5]);
+        if rx <= 0.0 || ry <= 0.0 {
+            return Self::solid(*edge);
+        }
+        let path = RoundedPath::new(
+            gdip::RectF {
+                X: cx - rx,
+                Y: cy - ry,
+                Width: rx * 2.,
+                Height: ry * 2.,
+            },
+            Outline::Ellipse,
+        )?;
+        unsafe {
+            let gradient = output("GdipCreatePathGradientFromPath", |p| {
+                gdip::GdipCreatePathGradientFromPath(path.0.as_ptr(), p)
+            })?;
+            let brush = Self(gradient.cast());
+            check(
+                "GdipSetPathGradientCenterPoint",
+                gdip::GdipSetPathGradientCenterPoint(
+                    gradient.as_ptr(),
+                    &gdip::PointF {
+                        X: cx + offset[0],
+                        Y: cy + offset[1],
+                    },
+                ),
+            )?;
+            let colors: Vec<_> = stops.iter().rev().map(|(_, c)| argb(*c)).collect();
+            let pos: Vec<_> = stops.iter().rev().map(|(t, _)| 1. - t).collect();
+            check(
+                "GdipSetPathGradientPresetBlend",
+                gdip::GdipSetPathGradientPresetBlend(
+                    gradient.as_ptr(),
+                    colors.as_ptr(),
+                    pos.as_ptr(),
+                    colors.len() as i32,
+                ),
+            )?;
+            Ok(brush)
+        }
+    }
     fn linear(rect: gdip::RectF, angle: f32, stops: &[(f32, [u8; 4])]) -> Result<Self, String> {
         if let [(0.0, first), (1.0, last)] = stops {
             return Self::gradient(rect, angle, *first, *last, &[]);

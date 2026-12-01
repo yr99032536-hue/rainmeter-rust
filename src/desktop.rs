@@ -2449,6 +2449,16 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
         MeterKind::Box { color } => base(*color),
         MeterKind::Shape { layers } => {
             for layer in layers {
+                if let Some(path) = &layer.path {
+                    path.draw(
+                        dc,
+                        meter.x.saturating_add(x),
+                        meter.y.saturating_add(y),
+                        &layer.fill,
+                        layer.stroke.as_ref().map(|(p, w)| (p, *w)),
+                    );
+                    continue;
+                }
                 let r = layer.bounds(meter.x.saturating_add(x), meter.y.saturating_add(y));
                 crate::shape::draw(
                     dc,
