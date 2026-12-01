@@ -159,7 +159,7 @@ fn command(command: &str) -> Command {
     }
 }
 
-fn arguments(command: &str) -> Vec<String> {
+pub(crate) fn arguments(command: &str) -> Vec<String> {
     let mut arguments = Vec::new();
     let mut current = String::new();
     let mut quoted = false;

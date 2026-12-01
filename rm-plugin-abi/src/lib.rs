@@ -16,6 +16,22 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 static SETTINGS_FILE: OnceLock<Vec<u16>> = OnceLock::new();
+static LEGACY_COMMAND: OnceLock<abi::LegacyCommand> = OnceLock::new();
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RmRustSetLegacyCommand(callback: abi::LegacyCommand) {
+    let _ = LEGACY_COMMAND.set(callback);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PluginBridge(command: *const u16, data: *const u16) -> *const u16 {
+    LEGACY_COMMAND
+        .get()
+        .map_or(std::ptr::null(), |callback| unsafe {
+            callback(command, data)
+        })
+}
+
 thread_local! {
     static LEGACY_MEASURE: Cell<*const MeasureBridge> = const { Cell::new(std::ptr::null()) };
 }
@@ -163,7 +179,9 @@ pub unsafe extern "C" fn LSLog(level: i32, _unused: *const u16, message: *const 
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-unsafe extern "C" { fn rm_format_log(rm: *mut c_void, level: i32, format: *const u16, ...); }
+unsafe extern "C" {
+    fn rm_format_log(rm: *mut c_void, level: i32, format: *const u16, ...);
+}
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[unsafe(naked)]

@@ -66,7 +66,8 @@ pub struct Skin {
     tooltip: Option<Tooltip>,
     pub menu: Vec<MenuEntry>,
     config_aliases: Options,
-    variables: Options,
+    variables: std::sync::Arc<Options>,
+    legacy_skin: Option<std::sync::Arc<crate::plugins::LegacySkin>>,
     binding_buffer: String,
     script_templates: Option<script::Templates>,
     pub(crate) script_error: Option<String>,
@@ -945,7 +946,8 @@ impl Skin {
                 .find(|section| section.name == "configaliases")
                 .map(|section| expand_options(&section.options, variables))
                 .unwrap_or_default(),
-            variables: variables.clone(),
+            variables: std::sync::Arc::new(variables.clone()),
+            legacy_skin: None,
             folder: path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
@@ -1097,6 +1099,8 @@ impl Skin {
 
     pub fn initialize_plugins(&mut self, window: HWND, dirs: &[PathBuf]) -> Result<(), String> {
         self.window = window;
+        self.legacy_skin =
+            crate::plugins::LegacySkin::register(window, &self.folder, &self.variables);
         let Some(config) = self.plugin_config.take() else {
             return Ok(());
         };
@@ -1431,7 +1435,10 @@ impl Skin {
                         self.action_value(value, tick)
                     };
                     if self.variables.get(&key) != Some(&value) {
-                        self.variables.insert(key.clone(), value);
+                        std::sync::Arc::make_mut(&mut self.variables).insert(key.clone(), value);
+                        if let Some(entry) = &self.legacy_skin {
+                            entry.sync(&self.variables);
+                        }
                         self.conditions.variables_changed(&self.variables);
                         self.rebind_variable_formulas(tick);
                         self.script_variable_changed(&key);
@@ -2051,6 +2058,21 @@ impl Skin {
 
     pub fn update(&mut self, tick: u64, local_time: &SYSTEMTIME) -> SkinChanges {
         let mut changes = SkinChanges::default();
+        if let Some(entry) = &self.legacy_skin {
+            let updates = entry.drain();
+            for (key, value) in updates {
+                let child = self.apply_commands(
+                    vec![actions::Command::Bang(vec![
+                        "!SetVariable".into(),
+                        key,
+                        value,
+                    ])],
+                    tick,
+                );
+                changes.drawing_changed |= child.drawing_changed;
+                changes.effects.extend(child.effects);
+            }
+        }
         let mut commands = Vec::new();
         for index in 0..self.measures.len() {
             self.sample_one(index, tick, local_time, false, &mut changes);

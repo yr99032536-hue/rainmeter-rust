@@ -11,8 +11,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -87,6 +87,100 @@ pub(crate) fn finish_blur_loads() {
         BLUR_IMAGES_PENDING.set(false);
         crate::managed_memory::collect_if_running();
     }
+}
+
+static LEGACY_SKINS: Mutex<Vec<Weak<LegacySkin>>> = Mutex::new(Vec::new());
+pub(crate) struct LegacySkin {
+    name: String,
+    path: PathBuf,
+    window: isize,
+    variables: Mutex<Weak<Options>>,
+    pending: Mutex<Vec<(String, String)>>,
+    pending_changes: AtomicBool,
+}
+impl LegacySkin {
+    pub(crate) fn register(
+        window: HWND,
+        folder: &Path,
+        variables: &Arc<Options>,
+    ) -> Option<Arc<Self>> {
+        let entry = Arc::new(Self {
+            name: variables.get("currentconfig")?.clone(),
+            path: folder.join(variables.get("currentfile")?),
+            window: window as isize,
+            variables: Mutex::new(Arc::downgrade(variables)),
+            pending: Mutex::default(),
+            pending_changes: AtomicBool::new(false),
+        });
+        let mut registry = LEGACY_SKINS.lock().unwrap_or_else(|e| e.into_inner());
+        registry.retain(|w| w.strong_count() != 0);
+        registry.push(Arc::downgrade(&entry));
+        Some(entry)
+    }
+    pub(crate) fn sync(&self, vars: &Arc<Options>) {
+        *self.variables.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(vars);
+    }
+    pub(crate) fn drain(&self) -> Vec<(String, String)> {
+        if !self.pending_changes.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+unsafe extern "C" fn legacy_command(command: *const u16, data: *const u16) -> *const u16 {
+    let command = unsafe { read_wide(command) }.to_ascii_lowercase();
+    let data = unsafe { read_wide(data) };
+    let registry = LEGACY_SKINS.lock().unwrap_or_else(|e| e.into_inner());
+    if command == "getconfig" {
+        let found = registry
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .find(|s| s.path.as_os_str().eq_ignore_ascii_case(&data));
+        return output(found.map(|s| format!("\"{}\"", s.name)).unwrap_or_default());
+    }
+    let args = crate::skin::actions::arguments(&data);
+    let skin = args.first().and_then(|config| {
+        registry
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .find(|s| s.name.eq_ignore_ascii_case(config))
+    });
+    drop(registry);
+    let result = match (command.as_str(), skin, args.as_slice()) {
+        ("getwindow", Some(s), _) => (s.window as u32).to_string(),
+        ("getvariable", Some(s), [_, key, ..]) => {
+            let key = key.to_ascii_lowercase();
+            let pending = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+                .or_else(|| {
+                    s.variables
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .upgrade()
+                        .and_then(|v| v.get(&key).cloned())
+                })
+                .unwrap_or_default()
+        }
+        ("getvariable", _, _) => String::new(),
+        ("setvariable", Some(s), [_, key, value]) => {
+            s.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((key.to_ascii_lowercase(), value.to_owned()));
+            s.pending_changes.store(true, Ordering::Release);
+            unsafe { PostMessageW(s.window as HWND, PLUGIN_READY, 0, 0) };
+            "success".into()
+        }
+        ("getwindow" | "setvariable", _, _) => "error".into(),
+        _ => "noop".into(),
+    };
+    output(result)
 }
 
 pub struct PluginHost {
@@ -394,6 +488,12 @@ impl PluginHost {
             ));
         }
         unsafe {
+            let register = module
+                .function::<unsafe extern "system" fn(abi::LegacyCommand)>(
+                    c"RmRustSetLegacyCommand",
+                )
+                .ok_or("Legacy command bridge missing")?;
+            register(legacy_command);
             let set = module
                 .function::<unsafe extern "system" fn(*const u16, usize)>(c"RmRustSetSettingsFile")
                 .ok_or("SDK settings-file entry missing")?;

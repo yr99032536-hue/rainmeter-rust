@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 
-pub const BRIDGE_VERSION: u32 = 2;
+pub const BRIDGE_VERSION: u32 = 3;
 
 #[repr(C)]
 pub struct MeasureBridge {
@@ -28,3 +28,5 @@ pub struct SkinBridge {
     pub data: *const c_void,
     pub execute: unsafe extern "system" fn(*const c_void, *const u16),
 }
+
+pub type LegacyCommand = unsafe extern "C" fn(*const u16, *const u16) -> *const u16;
