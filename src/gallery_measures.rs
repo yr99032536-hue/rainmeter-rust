@@ -99,7 +99,7 @@ impl WebMeasure {
             return Err("WebParser requires an HTTP(S) URL or a parent measure".into());
         }
         let pattern = (!pattern.is_empty())
-            .then(|| Regex::new(pattern).map(Arc::new))
+            .then(|| Regex::new(pattern).map(Arc::new).map_err(|e| e.to_string()))
             .transpose()
             .map_err(|e| format!("WebParser RegExp: {e}"))?;
         Ok(Self {
@@ -359,7 +359,9 @@ fn decode_response(bytes: &[u8], codepage: u32) -> Result<String, String> {
     }
     if matches!(codepage, 1200 | 1201) {
         let units: Vec<_> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| {
                 if codepage == 1200 {
                     u16::from_le_bytes([b[0], b[1]])
