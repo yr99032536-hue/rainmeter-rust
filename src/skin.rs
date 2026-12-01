@@ -1986,8 +1986,9 @@ impl Skin {
     }
 
     fn open_target(&self, raw: &str) -> Option<String> {
+        let raw = expand_variables(raw, &self.variables, 0);
         let Some(reference) = raw.strip_prefix('[') else {
-            return Some(raw.to_owned());
+            return Some(raw);
         };
         let (name, suffix) = reference.split_once(']')?;
         let web = self
@@ -3798,6 +3799,24 @@ mod tests {
                 .as_slice(),
             [SkinEffect::Activate { toggle: true, .. }]
         ));
+    }
+
+    #[test]
+    fn dynamic_mouse_launch_resolves_current_target_at_each_click() {
+        let mut skin = Skin::from_ini(concat!(
+            "[Variables]\nTarget=http://example.com/initial\n",
+            "[Launch]\nMeter=Image\nW=50\nH=50\nSolidColor=0,0,0,255\nDynamicVariables=1\n",
+            "LeftMouseUpAction=!Execute [\"#Target#\"]",
+        ))
+        .unwrap();
+        for target in ["http://example.com/initial", "https://example.org/changed"] {
+            let action = skin.mouse_command(MouseAction::Left, 25, 25).unwrap();
+            let result = skin.apply_actions(&action, 1);
+            assert!(
+                matches!(result.effects.as_slice(), [SkinEffect::Open(actual)] if actual == &format!("\"{target}\""))
+            );
+            skin.apply_actions("!SetVariable Target https://example.org/changed", 1);
+        }
     }
 
     #[test]
