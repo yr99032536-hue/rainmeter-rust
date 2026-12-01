@@ -102,6 +102,7 @@ pub enum SkinEffect {
         anchor: Option<(String, String)>,
     },
     WindowFlag(&'static str, i32),
+    FadeDuration(u32),
     Clipboard(String),
     ZPosition(i32),
     Refresh(Option<String>),
@@ -573,6 +574,7 @@ struct Measure {
     invert: bool,
     disabled: bool,
     paused: bool,
+    paused_tick: u64,
     divider: i32,
     substitutions: Vec<Substitution>,
     dynamic_string: Option<Vec<TextPiece>>,
@@ -1206,6 +1208,43 @@ impl Skin {
             .or(self.mouse.get(event))
     }
 
+    pub fn mouse_command(&self, event: MouseAction, x: i32, y: i32) -> Option<String> {
+        let hit = self.hit_meter(x, y, |m| m.mouse.get(event).is_some());
+        let data = hit.map(|i| &self.meters[i]);
+        let raw = data
+            .and_then(|m| m.mouse.get(event))
+            .or_else(|| self.mouse.get(event))?;
+        let Some(_) = raw.find('$') else {
+            return Some(raw.to_owned());
+        };
+        let (px, py, width, height) = data.map_or((x, y, self.width, self.height), |m| {
+            (x - m.x, y - m.y, m.width, m.height)
+        });
+        let mut text = raw.to_owned();
+        for (key, v, extent) in [("mousex", px, width), ("mousey", py, height)] {
+            for (suffix, n) in [
+                ("", v),
+                (
+                    ":%",
+                    ((f64::from(v) + 1.) * 100. / f64::from(extent.max(1))) as i32,
+                ),
+            ] {
+                for pattern in [format!("[${key}{suffix}]"), format!("${key}{suffix}$")] {
+                    while let Some(index) = text.to_ascii_lowercase().find(&pattern) {
+                        text.replace_range(index..index + pattern.len(), &n.to_string());
+                    }
+                }
+            }
+        }
+        Some(text)
+    }
+
+    pub fn cursor_file(&self, name: &str) -> Option<PathBuf> {
+        self.variables
+            .get("@")
+            .map(|root| Path::new(root).join("Cursors").join(name))
+    }
+
     pub fn cursor_name(&self, x: i32, y: i32) -> &str {
         let local = self
             .hit_meter(x, y, |m| m.mouse.has_click())
@@ -1357,6 +1396,9 @@ impl Skin {
                                 self.sample_one(index, tick, &clock::local(), true, &mut changes);
                             }
                         } else if command.contains("pause") {
+                            if !m.paused {
+                                m.paused_tick = tick;
+                            }
                             m.paused = if command.starts_with("!toggle") {
                                 !m.paused
                             } else {
@@ -1425,6 +1467,9 @@ impl Skin {
                 ("!fadeduration", [ms]) => {
                     if let Ok(value) = parse_number(ms) {
                         self.fade_duration = value.max(0.0) as u32;
+                        changes
+                            .effects
+                            .push(SkinEffect::FadeDuration(self.fade_duration));
                     }
                 }
                 ("!move", [x, y]) => {
@@ -1517,6 +1562,7 @@ impl Skin {
                     | "!togglemeter" | "!togglemetergroup",
                     [target, ..],
                 ) => {
+                    let mut updated = Vec::new();
                     for meter in self.meters.iter_mut().filter(|meter| {
                         if command.ends_with("group") {
                             meter
@@ -1536,6 +1582,10 @@ impl Skin {
                         meter.visible = visible;
                         // Rainmeter also overwrites Hidden in the skin's option table.
                         meter.hidden = None;
+                        updated.push((meter.name.clone(), if visible { "0" } else { "1" }));
+                    }
+                    for (name, hidden) in updated {
+                        self.remember_option(&name, "hidden", hidden.into());
                     }
                 }
                 ("!movemeter", [x, y, name]) => {
@@ -2252,7 +2302,7 @@ fn display_variables(variables: &mut Options, selection: &Selection) {
 
 impl Measure {
     fn condition_action(&mut self, tick: u64) -> Option<String> {
-        if self.disabled {
+        if self.disabled || self.paused {
             return None;
         }
         let action = self.action.as_ref()?;
@@ -2284,7 +2334,7 @@ impl Measure {
         let value = match self.kind {
             MeasureKind::Number(value) => value,
             MeasureKind::Script(ref lua) => lua.number,
-            MeasureKind::Counter => tick as f64,
+            MeasureKind::Counter => (if self.paused { self.paused_tick } else { tick }) as f64,
             MeasureKind::Time { numeric, .. } => numeric,
             MeasureKind::Calculated { value, .. } => value,
             MeasureKind::Text(ref text) => formula::text_number(text),
@@ -2632,6 +2682,7 @@ fn parse_measure(
         invert: option(options, "invertmeasure", "0") == "1",
         disabled: option(options, "disabled", "0") == "1",
         paused: option(options, "paused", "0") == "1",
+        paused_tick: 0,
         divider,
         substitutions: parse_substitutions(
             option(options, "substitute", ""),

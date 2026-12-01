@@ -554,19 +554,7 @@ impl Templates {
 }
 
 impl Skin {
-    pub(super) fn script_variable_changed(&mut self, _: &str) {
-        if let Some(cache) = &mut self.script_templates {
-            for (name, options) in cache.sections.iter() {
-                if options.contains_key("meter")
-                    && super::option(options, "dynamicvariables", "0") == "1"
-                {
-                    cache.dirty.insert(name.clone());
-                }
-            }
-        }
-    }
-
-    pub(super) fn script_option_changed(&mut self, name: &str, key: &str, value: &str) -> bool {
+    fn ensure_option_table(&mut self) {
         if self.script_templates.is_none() {
             let root = self.variables.get("skinspath").map(Path::new);
             if let Ok((sections, _, _, _)) =
@@ -592,6 +580,30 @@ impl Skin {
                 ));
             }
         }
+    }
+
+    pub(super) fn remember_option(&mut self, name: &str, key: &str, value: String) {
+        if let Some(cache) = &mut self.script_templates
+            && let Some(opts) = Rc::make_mut(&mut cache.sections).get_mut(name)
+        {
+            opts.insert(key.to_owned(), value);
+        }
+    }
+    pub(super) fn script_variable_changed(&mut self, _: &str) {
+        self.ensure_option_table();
+        if let Some(cache) = &mut self.script_templates {
+            for (name, options) in cache.sections.iter() {
+                if options.contains_key("meter")
+                    && super::option(options, "dynamicvariables", "0") == "1"
+                {
+                    cache.dirty.insert(name.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn script_option_changed(&mut self, name: &str, key: &str, value: &str) -> bool {
+        self.ensure_option_table();
         let Some(cache) = &mut self.script_templates else {
             return false;
         };
@@ -600,6 +612,15 @@ impl Skin {
         let Some(section) = Rc::make_mut(&mut cache.sections).get_mut(&name) else {
             return false;
         };
+        if name == "rainmeter" && key.starts_with("context") {
+            if value.is_empty() {
+                section.remove(&key);
+            } else {
+                section.insert(key, value.to_owned());
+            }
+            self.menu = super::menu_entries(&super::expand_options(section, &self.variables));
+            return true;
+        }
         if section.contains_key("meter") {
             if section.get(&key).map(String::as_str) != Some(value) {
                 if value.is_empty() {
@@ -651,7 +672,11 @@ impl Skin {
                 "onupdateaction" => self.measures[index].on_update = value.to_owned(),
                 _ => {}
             }
-            section.insert(key.clone(), value.to_owned());
+            if value.is_empty() {
+                section.remove(&key);
+            } else {
+                section.insert(key.clone(), value.to_owned());
+            }
             if let super::MeasureKind::Script(lua) = &mut self.measures[index].kind {
                 lua.options.insert(key.clone(), value.to_owned());
                 if let Err(err) = lua
@@ -664,7 +689,7 @@ impl Skin {
                 }
                 return true;
             }
-            return matches!(
+            if matches!(
                 key.as_str(),
                 "disabled"
                     | "paused"
@@ -673,7 +698,19 @@ impl Skin {
                     | "maxvalue"
                     | "invertmeasure"
                     | "onupdateaction"
-            );
+            ) {
+                return true;
+            }
+            // A running DLL owns its callback state until the host reloads it.
+            if matches!(self.measures[index].kind, super::MeasureKind::Plugin { .. }) {
+                return false;
+            }
+            let expanded = super::expand_options(section, &self.variables);
+            match super::parse_measure(&name, &expanded, &cache.names, &self.folder) {
+                Ok(next) => self.measures[index] = next,
+                Err(error) => eprintln!("[{name}] !SetOption: {error}"),
+            }
+            return true;
         }
         false
     }

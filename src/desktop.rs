@@ -181,6 +181,7 @@ struct WindowState {
     drag_origin: Option<(i32, i32)>,
     drag_finished: Option<(i32, i32)>,
     fade_hidden: bool,
+    cursors: CursorCache,
     tooltip: Option<Tooltip>,
     tooltip_point: Option<(i32, i32)>,
 }
@@ -266,6 +267,7 @@ impl Runtime<'_> {
             drag_origin: None,
             drag_finished: None,
             fade_hidden: false,
+            cursors: CursorCache::default(),
             tooltip: None,
             tooltip_point: None,
         });
@@ -500,9 +502,18 @@ impl Runtime<'_> {
                 }
             }
             SkinEffect::Menu(_) => {}
+            SkinEffect::FadeDuration(ms) => {
+                states[index].selection.fade_duration = ms;
+                if let (Some(profile), Some(config)) = (self.profile, self.config(&selection)) {
+                    write_ini(profile, &config, "FadeDuration", &ms.to_string())?;
+                }
+            }
             SkinEffect::ZPosition(z) => {
                 states[index].selection.z = z;
                 set_order(source, z);
+                if let (Some(profile), Some(config)) = (self.profile, self.config(&selection)) {
+                    write_ini(profile, &config, "AlwaysOnTop", &z.to_string())?;
+                }
             }
             SkinEffect::Route {
                 command,
@@ -906,7 +917,58 @@ fn write_ini(file: &Path, section: &str, key: &str, value: &str) -> Result<(), S
     Ok(())
 }
 
+#[derive(Default)]
+struct CursorCache(HashMap<PathBuf, HCURSOR>);
+impl Drop for CursorCache {
+    fn drop(&mut self) {
+        for &cursor in self.0.values().filter(|h| !h.is_null()) {
+            unsafe {
+                DestroyCursor(cursor);
+            }
+        }
+    }
+}
+
 impl WindowState {
+    fn set_cursor_at(&mut self, x: i32, y: i32) {
+        let name = self.skin.cursor_name(x, y);
+        if name.contains('.')
+            && let Some(file) = self.skin.cursor_file(name)
+        {
+            let handle = *self
+                .cursors
+                .0
+                .entry(file.clone())
+                .or_insert_with(|| unsafe { LoadCursorFromFileW(wide(&file).as_ptr()) });
+            if !handle.is_null() {
+                unsafe {
+                    SetCursor(handle);
+                }
+                return;
+            }
+        }
+        let system = match name {
+            "hand" => IDC_HAND,
+            "text" => IDC_IBEAM,
+            "help" => IDC_HELP,
+            "busy" => IDC_APPSTARTING,
+            "cross" => IDC_CROSS,
+            "pen" => 32631usize as *const u16,
+            "no" => IDC_NO,
+            "size_all" => IDC_SIZEALL,
+            "size_nesw" => IDC_SIZENESW,
+            "size_ns" => IDC_SIZENS,
+            "size_nwse" => IDC_SIZENWSE,
+            "size_we" => IDC_SIZEWE,
+            "uparrow" => IDC_UPARROW,
+            "wait" => IDC_WAIT,
+            _ => IDC_ARROW,
+        };
+        unsafe {
+            SetCursor(LoadCursorW(null_mut(), system));
+        }
+    }
+
     fn ensure_alpha(&mut self) -> Result<(), String> {
         if self.alpha.is_some() {
             return Ok(());
@@ -1799,11 +1861,7 @@ unsafe extern "system" fn window_proc(
                     clear_drag_selection();
                 }
                 let (x, y) = mouse_point(lparam);
-                if let Some(action) = (*state)
-                    .skin
-                    .mouse_at(MouseAction::LeftDown, x, y)
-                    .map(str::to_owned)
-                {
+                if let Some(action) = (*state).skin.mouse_command(MouseAction::LeftDown, x, y) {
                     (*state).invoke(&action, true);
                     return 0;
                 }
@@ -1850,15 +1908,17 @@ unsafe extern "system" fn window_proc(
                     (*state)
                         .effects
                         .push((SkinEffect::Menu(false), ActionOrigin::User));
-                } else if let Some(action) = (*state).skin.mouse_at(event, x, y).map(str::to_owned)
-                {
+                } else if let Some(action) = (*state).skin.mouse_command(event, x, y) {
                     (*state).invoke(&action, true);
                 } else if message == WM_RBUTTONUP {
                     (*state)
                         .effects
                         .push((SkinEffect::Menu(false), ActionOrigin::User));
                 }
-                0
+                isize::from(matches!(
+                    message,
+                    WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK
+                ))
             }
             WM_CONTEXTMENU if !state.is_null() => {
                 (*state)
@@ -1881,11 +1941,7 @@ unsafe extern "system" fn window_proc(
                 } else {
                     MouseAction::WheelDown
                 };
-                if let Some(action) = (*state)
-                    .skin
-                    .mouse_at(event, x - left, y - top)
-                    .map(str::to_owned)
-                {
+                if let Some(action) = (*state).skin.mouse_command(event, x - left, y - top) {
                     (*state).invoke(&action, true);
                 }
                 0
@@ -1893,23 +1949,7 @@ unsafe extern "system" fn window_proc(
             WM_SETCURSOR if !state.is_null() && (lparam as u16) == HTCLIENT as u16 => {
                 let (x, y) = cursor_position();
                 let (left, top) = window_position(window);
-                let name = match (*state).skin.cursor_name(x - left, y - top) {
-                    "hand" => IDC_HAND,
-                    "text" => IDC_IBEAM,
-                    "help" => IDC_HELP,
-                    "busy" => IDC_APPSTARTING,
-                    "cross" => IDC_CROSS,
-                    "no" => IDC_NO,
-                    "size_all" => IDC_SIZEALL,
-                    "size_nesw" => IDC_SIZENESW,
-                    "size_ns" => IDC_SIZENS,
-                    "size_nwse" => IDC_SIZENWSE,
-                    "size_we" => IDC_SIZEWE,
-                    "uparrow" => IDC_UPARROW,
-                    "wait" => IDC_WAIT,
-                    _ => IDC_ARROW,
-                };
-                SetCursor(LoadCursorW(null_mut(), name));
+                (*state).set_cursor_at(x - left, y - top);
                 1
             }
             WM_ENTERSIZEMOVE if !state.is_null() => {
