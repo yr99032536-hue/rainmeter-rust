@@ -1046,6 +1046,13 @@ impl Skin {
         (resolved, file.map(str::to_owned))
     }
 
+    pub fn loaded_plugins(&self) -> Vec<PathBuf> {
+        self.plugins
+            .as_ref()
+            .map(PluginHost::loaded_modules)
+            .unwrap_or_default()
+    }
+
     pub fn write_diagnostics(
         &self,
         output: &mut impl std::io::Write,

@@ -120,7 +120,7 @@ impl Administration {
         self.options.full || !self.options.processes.is_empty()
     }
     fn manager(&self, rt: &Runtime<'_>, states: &[Box<WindowState>]) {
-        if let (Some(root), Some(dir)) = (rt.root, rt.profile.and_then(Path::parent)) {
+        if let (Some(root), Some(profile)) = (rt.root, rt.profile) {
             let active = states
                 .iter()
                 .filter(|s| !s.window.is_null())
@@ -128,7 +128,7 @@ impl Administration {
                 .collect::<Vec<_>>();
             controller::manage(
                 root,
-                dir,
+                profile,
                 &active,
                 self.game,
                 self.options.full,
@@ -212,6 +212,11 @@ impl Administration {
                 }
                 self.manager(rt, states);
             }
+            Event::ProgramSettings(editor, debug) => {
+                let p = rt.profile.ok_or("Missing profile")?;
+                write_ini(p, "Rainmeter", "ConfigEditor", &editor)?;
+                write_ini(p, "Rainmeter", "Debug", if debug { "1" } else { "0" })?;
+            }
             Event::GameSettings(processes, start, stop) => {
                 let profile = rt.profile.ok_or("Missing profile")?;
                 for name in [&start, &stop] {
@@ -294,28 +299,85 @@ impl Administration {
             "!quit" => unsafe { PostQuitMessage(0) },
             "!traymenu" => controller::tray_menu(),
             "!resetstats" => crate::skin::reset_network_stats(),
-            "!manage" => self.manager(rt, states),
+            "!manage" => {
+                self.manager(rt, states);
+                controller::select_manager_view(args);
+            }
             "!about" => {
-                let mut snapshot = format!("Rainmeter Rust {}\r\n\r\n", env!("CARGO_PKG_VERSION"));
-                let mut data = Vec::new();
-                for state in states.iter().filter(|s| !s.window.is_null()) {
-                    writeln!(data, "\n{}", state.selection.path.display()).ok();
-                    state
-                        .skin
-                        .write_diagnostics(&mut data, state.tick)
-                        .map_err(|e| e.to_string())?;
-                }
-                snapshot.push_str(&String::from_utf8_lossy(&data).replace('\n', "\r\n"));
-                if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-                    let path = Path::new(&dir).join(r"Rainmeter Rust\logs\skin-errors.log");
-                    if let Ok(log) = std::fs::read_to_string(path) {
-                        snapshot.push_str("\r\nRecent log\r\n");
-                        let mut lines = log.lines().rev().take(50).collect::<Vec<_>>();
-                        lines.reverse();
-                        snapshot.push_str(&lines.join("\r\n"));
+                let view = args
+                    .first()
+                    .map(|v| v.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let mut text = Vec::new();
+                match view.as_str() {
+                    "skins" | "measures" => {
+                        for s in states.iter().filter(|s| !s.window.is_null()) {
+                            writeln!(text, "\n{}", s.selection.path.display()).unwrap();
+                            s.skin
+                                .write_diagnostics(&mut text, s.tick)
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    "plugins" => {
+                        let loaded: std::collections::BTreeSet<_> = states
+                            .iter()
+                            .filter(|s| !s.window.is_null())
+                            .flat_map(|s| s.skin.loaded_plugins())
+                            .collect();
+                        for dir in rt.plugin_dirs {
+                            let mut files: Vec<_> = std::fs::read_dir(dir)
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|p| {
+                                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                                })
+                                .collect();
+                            files.sort();
+                            for p in files {
+                                writeln!(
+                                    text,
+                                    "{}  {}",
+                                    if loaded.contains(&p) {
+                                        "Loaded"
+                                    } else {
+                                        "Available"
+                                    },
+                                    p.display()
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                    "version" => {
+                        writeln!(
+                            text,
+                            "Rainmeter Rust {} ({})",
+                            env!("CARGO_PKG_VERSION"),
+                            std::env::consts::ARCH
+                        )
+                        .unwrap();
+                        if let Ok(exe) = std::env::current_exe() {
+                            writeln!(text, "Program: {}", exe.display()).unwrap();
+                        }
+                        if let Some(p) = rt.profile {
+                            writeln!(text, "Settings: {}", p.display()).unwrap();
+                        }
+                        if let Some(p) = rt.root {
+                            writeln!(text, "Skins: {}", p.display()).unwrap();
+                        }
+                    }
+                    _ => {
+                        if let Some(log) = log_path().and_then(|p| std::fs::read_to_string(p).ok())
+                        {
+                            let mut lines: Vec<_> = log.lines().rev().take(250).collect();
+                            lines.reverse();
+                            writeln!(text, "{}", lines.join("\n")).unwrap();
+                        }
                     }
                 }
-                controller::diagnostics(&snapshot)?;
+                controller::diagnostics(&String::from_utf8_lossy(&text).replace('\n', "\r\n"))?;
             }
             "!refreshapp" => {
                 reload_profile(rt, states, trace)?;
@@ -359,10 +421,24 @@ impl Administration {
             }
             "!log" => {
                 let msg = args.first().ok_or("Missing message")?;
-                if let Some(p) = rt.profile {
-                    log_skin_error(p, msg);
-                } else {
-                    eprintln!("{msg}");
+                let level = args
+                    .get(1)
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_else(|| "NOTICE".into());
+                if !matches!(level.as_str(), "ERROR" | "WARNING" | "NOTICE" | "DEBUG") {
+                    return Err("!Log: Invalid type".into());
+                }
+                if level != "DEBUG"
+                    || rt
+                        .profile
+                        .and_then(|p| read_ini(p, "Rainmeter", "Debug").ok())
+                        .is_some_and(|v| v.parse::<i32>().unwrap_or(0) != 0)
+                {
+                    if let Some(p) = rt.profile {
+                        log_message(p, &level, msg);
+                    } else {
+                        eprintln!("{level}: {msg}");
+                    }
                 }
             }
             "!setwallpaper" => wallpaper(

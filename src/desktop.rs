@@ -1637,6 +1637,10 @@ pub(crate) fn log_path() -> Option<PathBuf> {
 }
 
 fn log_skin_error(path: &Path, message: &str) {
+    log_message(path, "ERROR", message);
+}
+
+fn log_message(path: &Path, level: &str, message: &str) {
     let Some(log) = log_path() else {
         return;
     };
@@ -1658,7 +1662,7 @@ fn log_skin_error(path: &Path, message: &str) {
         unsafe { GetLocalTime(&mut now) };
         let _ = writeln!(
             file,
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}\t{}\t{}",
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}\t{level}\t{}\t{}",
             now.wYear,
             now.wMonth,
             now.wDay,

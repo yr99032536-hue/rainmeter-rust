@@ -30,6 +30,10 @@ const PROCESSES: usize = 110;
 const START_LAYOUT: usize = 111;
 const STOP_LAYOUT: usize = 112;
 const APPLY_GAME: usize = 113;
+const EDITOR: usize = 114;
+const DEBUG_SETTING: usize = 115;
+const SAVE_SETTINGS: usize = 116;
+const ABOUT_VIEWS: [&str; 4] = ["Log", "Skins", "Plugins", "Version"];
 
 thread_local! {
     static CONTROL: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -43,6 +47,7 @@ pub enum Event {
     Application(String, Vec<String>),
     Toggle(String, String),
     Save(String),
+    ProgramSettings(String, bool),
     ToggleGame,
     ToggleAuto,
     GameSettings(String, String, String),
@@ -391,14 +396,14 @@ pub fn list_configs(root: &Path) -> Vec<(String, String)> {
 }
 pub fn manage(
     root: &Path,
-    settings: &Path,
+    profile: &Path,
     active: &[PathBuf],
     game: bool,
     auto: bool,
     game_settings: [&str; 3],
 ) {
     let files = list_configs(root);
-    let mut layouts: Vec<_> = std::fs::read_dir(settings.join("Layouts"))
+    let mut layouts: Vec<_> = std::fs::read_dir(profile.parent().unwrap_or(root).join("Layouts"))
         .into_iter()
         .flatten()
         .flatten()
@@ -417,7 +422,7 @@ pub fn manage(
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 650,
-                592,
+                686,
                 null_mut(),
                 null_mut(),
                 GetModuleHandleW(null()),
@@ -530,7 +535,43 @@ pub fn manage(
                 (416, 496, 196, 30),
                 APPLY_GAME,
             );
+            child(h, w!("STATIC"), "Skin editor", 0, (12, 544, 89, 22), 0);
+            child(
+                h,
+                w!("EDIT"),
+                "",
+                WS_BORDER | ES_AUTOHSCROLL as u32,
+                (112, 541, 500, 23),
+                EDITOR,
+            );
+            child(
+                h,
+                w!("BUTTON"),
+                "Debug logging",
+                BS_AUTOCHECKBOX as u32,
+                (12, 576, 180, 25),
+                DEBUG_SETTING,
+            );
+            child(
+                h,
+                w!("BUTTON"),
+                "Save program settings",
+                0,
+                (416, 573, 196, 30),
+                SAVE_SETTINGS,
+            );
         }
+        let setting = |key| crate::desktop::read_ini(profile, "Rainmeter", key).unwrap_or_default();
+        SetWindowTextW(
+            GetDlgItem(h, EDITOR as i32),
+            wide(setting("ConfigEditor")).as_ptr(),
+        );
+        SendMessageW(
+            GetDlgItem(h, DEBUG_SETTING as i32),
+            BM_SETCHECK,
+            usize::from(setting("Debug").parse::<i32>().unwrap_or(0) != 0),
+            0,
+        );
         for (id, value) in [PROCESSES, START_LAYOUT, STOP_LAYOUT]
             .into_iter()
             .zip(game_settings)
@@ -635,6 +676,17 @@ unsafe extern "system" fn manager_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             REFRESH => enqueue(Event::Application("!refreshapp".into(), vec![])),
+            SAVE_SETTINGS => {
+                let editor = GetDlgItem(h, EDITOR as i32);
+                let mut buf = vec![0u16; GetWindowTextLengthW(editor) as usize + 1];
+                let n = GetWindowTextW(editor, buf.as_mut_ptr(), buf.len() as i32);
+                let debug =
+                    SendMessageW(GetDlgItem(h, DEBUG_SETTING as i32), BM_GETCHECK, 0, 0) != 0;
+                enqueue(Event::ProgramSettings(
+                    String::from_utf16_lossy(&buf[..n as usize]),
+                    debug,
+                ));
+            }
             APPLY_GAME => {
                 let value = |id| {
                     let mut buf = vec![0u16; 2048];
@@ -676,6 +728,42 @@ pub fn manager_open() -> bool {
     !MANAGER.get().is_null()
 }
 
+pub fn select_manager_view(args: &[String]) {
+    let h = MANAGER.get();
+    if h.is_null() {
+        return;
+    }
+    let view = args
+        .first()
+        .map(|a| a.to_ascii_lowercase())
+        .unwrap_or_default();
+    let id = match view.as_str() {
+        "layouts" | "themes" => NAME,
+        "gamemode" => PROCESSES,
+        "settings" => EDITOR,
+        _ => LIST,
+    };
+    unsafe {
+        let control = GetDlgItem(h, id as i32);
+        if id == LIST
+            && let Some(config) = args.get(1)
+        {
+            let index = DATA.with_borrow(|d| {
+                d.entries.iter().position(|(c, f)| {
+                    c.eq_ignore_ascii_case(config)
+                        && args
+                            .get(2)
+                            .is_none_or(|wanted| wanted.eq_ignore_ascii_case(f))
+                })
+            });
+            if let Some(i) = index {
+                SendMessageW(control, LB_SETCURSEL, i, 0);
+            }
+        }
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(control);
+    }
+}
+
 pub fn diagnostics(text: &str) -> Result<(), String> {
     unsafe {
         let class = windows_sys::core::w!("RainmeterRustDiagnostics");
@@ -709,12 +797,22 @@ pub fn diagnostics(text: &str) -> Result<(), String> {
             if h.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
+            for (i, label) in ABOUT_VIEWS.iter().enumerate() {
+                child(
+                    h,
+                    w!("BUTTON"),
+                    label,
+                    0,
+                    (8 + 100 * i as i32, 4, 96, 25),
+                    200 + i,
+                );
+            }
             child(
                 h,
                 windows_sys::core::w!("EDIT"),
                 "",
                 ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL | WS_HSCROLL,
-                (0, 0, 720, 500),
+                (0, 34, 720, 466),
                 1,
             );
             DIAGNOSTICS.set(h);
@@ -731,10 +829,28 @@ unsafe extern "system" fn info_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         if msg == WM_DESTROY {
             DIAGNOSTICS.set(null_mut());
         }
+        if msg == WM_COMMAND
+            && let Some(view) = (wp & 65535)
+                .checked_sub(200)
+                .and_then(|i| ABOUT_VIEWS.get(i))
+        {
+            enqueue(Event::Application(
+                "!about".into(),
+                vec![(*view).to_owned()],
+            ));
+            return 0;
+        }
         if msg == WM_SIZE {
             let child = GetDlgItem(h, 1);
             if !child.is_null() {
-                MoveWindow(child, 0, 0, lp as i32 & 65535, (lp as u32 >> 16) as i32, 1);
+                MoveWindow(
+                    child,
+                    0,
+                    34,
+                    lp as i32 & 65535,
+                    ((lp as u32 >> 16) as i32 - 34).max(0),
+                    1,
+                );
             }
             return 0;
         }
