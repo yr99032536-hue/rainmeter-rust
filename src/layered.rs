@@ -388,6 +388,34 @@ mod tests {
     }
 
     #[test]
+    fn sprite_transition_draws_in_between_frames_without_updating_measures() {
+        let path = std::env::temp_dir().join(format!("rr-bitmap-timed-{}.bmp", std::process::id()));
+        crate::image::test_pixel_bitmap(&path);
+        let mut bmp = std::fs::read(&path).unwrap();
+        bmp[2] = 66;
+        bmp[18] = 4;
+        bmp[34] = 12;
+        bmp.truncate(54);
+        bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 255]);
+        std::fs::write(&path, bmp).unwrap();
+        let mut skin=Skin::from_ini(&format!("[Rainmeter]\nTransitionUpdate=100\n[Value]\nMeasure=Calc\nFormula=Counter\nMaxValue=2\n[Sprite]\nMeter=Bitmap\nMeasureName=Value\nBitmapFrames=4\nBitmapTransitionFrames=1\nBitmapImage={}",path.display())).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut surface = AlphaSurface::new(1, 1).unwrap();
+        let time = unsafe { std::mem::zeroed() };
+        skin.update(1, &time);
+        let start = std::time::Instant::now();
+        assert!(skin.has_active_transitions());
+        surface.render_skin(&skin);
+        assert_eq!(surface.black.pixels()[0], [0, 0, 255, 255]);
+        for (elapsed, want) in [(125, [0, 255, 0, 255]), (225, [255, 0, 0, 255])] {
+            assert!(skin.advance_transitions(start + std::time::Duration::from_millis(elapsed)));
+            surface.render_skin(&skin);
+            assert_eq!(surface.black.pixels()[0], want);
+        }
+        assert!(!skin.has_active_transitions());
+    }
+
+    #[test]
     fn filled_path_uses_local_coordinates_and_applies_generic_shape_transform() {
         let skin=Skin::from_ini("[Layer]\nMeter=Shape\nShape=Path Boundary | Fill Color 255,0,0 | StrokeWidth 0 | Offset 10,4\nBoundary=0,0 | LineTo 12,0 | LineTo 12,12 | LineTo 0,12 | ClosePath 1").unwrap();
         assert_eq!((skin.width, skin.height), (22, 16));

@@ -39,7 +39,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const UPDATE_TIMER: usize = 1;
 const FADE_TIMER: usize = 2;
 const HOVER_CHECK_TIMER: usize = 3;
-const FIRST_DELAY_TIMER: usize = 4;
+const TRANSITION_TIMER: usize = 4;
+const FIRST_DELAY_TIMER: usize = 5;
 const RUN_ACTIONS: u32 = WM_APP + 20;
 const SNAPSHOT_TRACE: u32 = WM_APP + 83;
 
@@ -173,6 +174,7 @@ struct WindowState {
     selection: Selection,
     effects: Vec<(SkinEffect, ActionOrigin)>,
     next_delay_timer: usize,
+    transition_timer: bool,
     delayed: HashMap<usize, (DelayedActions, ActionOrigin)>,
     fade: Option<Fade>,
     alpha_size: (i32, i32),
@@ -259,6 +261,7 @@ impl Runtime<'_> {
                 .map(|effect| (effect, ActionOrigin::Automatic))
                 .collect(),
             next_delay_timer: FIRST_DELAY_TIMER,
+            transition_timer: false,
             delayed: HashMap::new(),
             fade: None,
             alpha_size: size,
@@ -1103,6 +1106,25 @@ impl WindowState {
     }
 
     fn apply_changes(&mut self, changes: SkinChanges, origin: ActionOrigin) -> Result<(), String> {
+        let moving = self.skin.has_active_transitions();
+        if moving != self.transition_timer {
+            if moving {
+                if unsafe {
+                    SetTimer(
+                        self.window,
+                        TRANSITION_TIMER,
+                        self.skin.bitmap_transition_ms.unwrap_or(100),
+                        None,
+                    )
+                } == 0
+                {
+                    return Err(last_error("SetTimer"));
+                }
+            } else {
+                unsafe { KillTimer(self.window, TRANSITION_TIMER) };
+            }
+            self.transition_timer = moving;
+        }
         if !changes.effects.is_empty() {
             // SAFETY: This wakes GetMessage if the callback was invoked by a sent Win32 message.
             unsafe { PostMessageW(self.window, RUN_ACTIONS, 0, 0) };
@@ -1753,6 +1775,20 @@ unsafe extern "system" fn window_proc(
             }
             WM_TIMER if wparam >= FIRST_DELAY_TIMER && !state.is_null() => {
                 (*state).resume_delay(wparam);
+                0
+            }
+            WM_TIMER if wparam == TRANSITION_TIMER && !state.is_null() => {
+                let state = &mut *state;
+                let changed = state.skin.advance_transitions(std::time::Instant::now());
+                if let Err(error) = state.apply_changes(
+                    SkinChanges {
+                        drawing_changed: changed,
+                        ..Default::default()
+                    },
+                    ActionOrigin::Automatic,
+                ) {
+                    state.error = Some(error);
+                }
                 0
             }
             WM_TIMER if wparam == UPDATE_TIMER && !state.is_null() => {

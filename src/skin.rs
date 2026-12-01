@@ -47,6 +47,7 @@ pub struct Skin {
     pub background_margins: [i32; 4],
     pub meters: Vec<Meter>,
     pub has_buttons: bool,
+    pub bitmap_transition_ms: Option<u32>,
     measures: Vec<Measure>,
     conditions: conditions::Conditions,
     variable_formulas: Vec<(usize, String)>,
@@ -619,6 +620,27 @@ enum TextPiece {
 }
 
 impl Skin {
+    pub(crate) fn has_active_transitions(&self) -> bool {
+        self.bitmap_transition_ms.is_some()
+            && self
+                .meters
+                .iter()
+                .any(|m| m.visible && matches!(&m.kind,MeterKind::Bitmap(b) if b.moving()))
+    }
+    pub(crate) fn advance_transitions(&mut self, now: std::time::Instant) -> bool {
+        let Some(interval) = self.bitmap_transition_ms else {
+            return false;
+        };
+        let mut changed = false;
+        for m in &mut self.meters {
+            if m.visible
+                && let MeterKind::Bitmap(b) = &mut m.kind
+            {
+                changed |= b.advance(now, interval);
+            }
+        }
+        changed
+    }
     pub fn load_selected(
         selection: &Selection,
         skins_root: Option<&Path>,
@@ -894,6 +916,13 @@ impl Skin {
             background_image,
             background_mode,
             background_margins,
+            bitmap_transition_ms: meters
+                .iter()
+                .any(|m| matches!(&m.kind, MeterKind::Bitmap(b) if b.uses_transitions()))
+                .then(|| {
+                    integer_option(&settings, "transitionupdate", 100).map(|n| n.max(1) as u32)
+                })
+                .transpose()?,
             has_buttons: meters
                 .iter()
                 .any(|m| matches!(m.kind, MeterKind::Image { frame: Some(_), .. })),
