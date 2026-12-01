@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -197,8 +197,8 @@ struct HostSkin {
     folder: PathBuf,
     name: Vec<u16>,
     settings: Vec<u16>,
-    sections: Sections,
-    variables: Options,
+    sections: RwLock<Sections>,
+    variables: RwLock<Options>,
     window: AtomicIsize,
     commands: Mutex<Vec<String>>,
     values: Mutex<HashMap<String, (f64, Option<String>)>>,
@@ -235,6 +235,9 @@ struct SdkMeasure {
     finalize: Option<Finalize>,
     easy_blur: bool,
     legacy: Option<LegacyCallbacks>,
+    reload: Option<Reload>,
+    dynamic: bool,
+    pending_reload: bool,
     max: f64,
 }
 
@@ -258,8 +261,8 @@ impl PluginHost {
                     .cloned()
                     .unwrap_or_else(|| std::env::temp_dir().join("Rainmeter.data")),
             ),
-            sections,
-            variables,
+            sections: RwLock::new(sections),
+            variables: RwLock::new(variables),
             window: AtomicIsize::new(0),
             commands: Mutex::default(),
             values: Mutex::default(),
@@ -282,6 +285,41 @@ impl PluginHost {
         self.shared.window.store(window as isize, Ordering::Relaxed);
     }
 
+    pub fn set_option(&self, section: &str, key: &str, value: &str) {
+        let mut sections = self
+            .shared
+            .sections
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(options) = sections.get_mut(section) {
+            if value.is_empty() {
+                options.remove(key);
+            } else {
+                options.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+
+    pub fn set_variable(&self, key: &str, value: &str) {
+        self.shared
+            .variables
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_owned(), value.to_owned());
+    }
+
+    pub fn reset_options(&self, sections: Sections, variables: Options) {
+        *self
+            .shared
+            .sections
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = sections;
+        *self
+            .shared
+            .variables
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = variables;
+    }
     pub fn drain_commands(&self) -> Vec<String> {
         std::mem::take(
             &mut *self
@@ -433,6 +471,14 @@ impl PluginHost {
                     finalize,
                     easy_blur,
                     legacy,
+                    reload,
+                    dynamic: self.shared.option(
+                        &measure_name.to_ascii_lowercase(),
+                        "dynamicvariables",
+                        "0",
+                        true,
+                    ) != "0",
+                    pending_reload: false,
                     max,
                 },
             )))))
@@ -448,13 +494,7 @@ impl PluginHost {
             return None;
         }
         let key = name.to_ascii_lowercase();
-        let option = |name| {
-            self.shared
-                .sections
-                .get(&key)
-                .and_then(|options| options.get(name))
-                .map_or_else(String::new, |value| self.shared.expand(value, false, 0))
-        };
+        let option = |name: &str| self.shared.option(&key, name, "", false);
         let measure = web_now_playing::Measure::new(
             &option("playertype"),
             &option("defaultpath"),
@@ -519,6 +559,25 @@ fn check_web_now_playing_listener() -> Result<(), String> {
 }
 
 impl PluginMeasure {
+    pub fn options_changed(&mut self) {
+        match &mut self.0 {
+            PluginBackend::Sdk(sdk) => {
+                sdk.pending_reload = sdk.reload.is_some();
+                sdk.dynamic = sdk.context.option("", "dynamicvariables", "0", true) != "0";
+            }
+            PluginBackend::WindowsMedia {
+                measure,
+                shared,
+                key,
+            } => {
+                *measure = web_now_playing::Measure::new(
+                    &shared.option(key, "playertype", "", true),
+                    &shared.option(key, "defaultpath", "", true),
+                    &shared.folder,
+                );
+            }
+        }
+    }
     pub fn max(&self) -> f64 {
         match &self.0 {
             PluginBackend::Sdk(measure) => measure.max,
@@ -575,6 +634,12 @@ impl SdkMeasure {
                     });
                     (value, text)
                 });
+            }
+            if (self.pending_reload || self.dynamic)
+                && let Some(reload) = self.reload
+            {
+                self.pending_reload = false;
+                reload(self.data, &*self._measure_bridge, &mut self.max);
             }
             let value = self.update.map_or(0.0, |update| update(self.data));
             let string = self.get_string.and_then(|get_string| {
@@ -764,17 +829,20 @@ impl HostMeasure {
         } else {
             &section.to_ascii_lowercase()
         };
-        let text = self
-            .shared
-            .sections
-            .get(section)
-            .and_then(|options| options.get(&key.to_ascii_lowercase()))
-            .map_or(default, String::as_str);
-        self.shared.expand(text, replace_measures, 0)
+        self.shared.option(section, key, default, replace_measures)
     }
 }
 
 impl HostSkin {
+    fn option(&self, section: &str, key: &str, default: &str, replace_measures: bool) -> String {
+        let raw = self
+            .sections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(section)
+            .and_then(|options| options.get(&key.to_ascii_lowercase()).cloned());
+        self.expand(raw.as_deref().unwrap_or(default), replace_measures, 0)
+    }
     fn expand(&self, text: &str, replace_measures: bool, depth: usize) -> String {
         if depth >= 8 {
             return text.to_owned();
@@ -782,9 +850,13 @@ impl HostSkin {
         let mut result = replace_tokens(text, '#', '#', |label| {
             let key = label.to_ascii_lowercase();
             self.geometry_variable(&key).or_else(|| {
-                self.variables
+                let value = self
+                    .variables
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(&key)
-                    .map(|value| self.expand(value, false, depth + 1))
+                    .cloned();
+                value.map(|value| self.expand(&value, false, depth + 1))
             })
         });
         if replace_measures && result.contains('[') {

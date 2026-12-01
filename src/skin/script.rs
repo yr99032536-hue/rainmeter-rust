@@ -614,6 +614,9 @@ impl Skin {
         let Some(section) = Rc::make_mut(&mut cache.sections).get_mut(&name) else {
             return false;
         };
+        if let Some(host) = &self.plugins {
+            host.set_option(&name, &key, value);
+        }
         if name == "rainmeter" && key.starts_with("context") {
             if value.is_empty() {
                 section.remove(&key);
@@ -691,6 +694,12 @@ impl Skin {
                 }
                 return true;
             }
+            if let super::MeasureKind::Plugin { instance, .. } = &mut self.measures[index].kind {
+                if let Some(plugin) = instance {
+                    plugin.options_changed();
+                }
+                return true;
+            }
             if matches!(
                 key.as_str(),
                 "disabled"
@@ -702,10 +711,6 @@ impl Skin {
                     | "onupdateaction"
             ) {
                 return true;
-            }
-            // A running DLL owns its callback state until the host reloads it.
-            if matches!(self.measures[index].kind, super::MeasureKind::Plugin { .. }) {
-                return false;
             }
             let expanded = super::expand_options(section, &self.variables);
             match super::parse_measure(&name, &expanded, &cache.names, &self.folder) {

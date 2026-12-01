@@ -1136,8 +1136,14 @@ impl Skin {
             return false;
         }
         self.window = current.window;
-        self.plugin_config = None;
         self.plugins = current.plugins.take();
+        if let Some(config) = self.plugin_config.take()
+            && let Some(host) = &self.plugins
+        {
+            host.reset_options(config.sections, config.variables);
+        }
+        self.legacy_skin =
+            crate::plugins::LegacySkin::register(self.window, &self.folder, &self.variables);
         let mut existing = current
             .measures
             .iter_mut()
@@ -1148,6 +1154,13 @@ impl Skin {
             {
                 std::mem::swap(&mut measure.kind, &mut old.kind);
                 measure.max = old.max;
+                if let MeasureKind::Plugin {
+                    instance: Some(plugin),
+                    ..
+                } = &mut measure.kind
+                {
+                    plugin.options_changed();
+                }
             }
         }
         true
@@ -1437,6 +1450,9 @@ impl Skin {
                         self.action_value(value, tick)
                     };
                     if self.variables.get(&key) != Some(&value) {
+                        if let Some(host) = &self.plugins {
+                            host.set_variable(&key, &value);
+                        }
                         std::sync::Arc::make_mut(&mut self.variables).insert(key.clone(), value);
                         if let Some(entry) = &self.legacy_skin {
                             entry.sync(&self.variables);
@@ -2046,7 +2062,12 @@ impl Skin {
                     value,
                     text,
                     ..
-                } => (*value, *text) = plugin.update(),
+                } => {
+                    (*value, *text) = plugin.update();
+                    if !measure.max_explicit {
+                        measure.max = configured_plugin_max(None, plugin.max());
+                    }
+                }
                 MeasureKind::WebParser(web) => web.start(tick, self.window),
                 MeasureKind::Native(native) if !self.window.is_null() => {
                     if let Some(max) = native.sample() {
