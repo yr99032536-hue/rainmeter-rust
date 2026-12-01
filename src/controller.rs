@@ -33,6 +33,7 @@ const APPLY_GAME: usize = 113;
 
 thread_local! {
     static CONTROL: Cell<HWND> = const { Cell::new(null_mut()) };
+    static DIAGNOSTICS: Cell<HWND> = const { Cell::new(null_mut()) };
     static MANAGER: Cell<HWND> = const { Cell::new(null_mut()) };
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
 }
@@ -679,7 +680,7 @@ pub fn diagnostics(text: &str) -> Result<(), String> {
     unsafe {
         let class = windows_sys::core::w!("RainmeterRustDiagnostics");
         let hinst = GetModuleHandleW(null());
-        let existing = FindWindowW(class, null());
+        let existing = DIAGNOSTICS.get();
         let hwnd = if !existing.is_null() {
             existing
         } else {
@@ -716,6 +717,7 @@ pub fn diagnostics(text: &str) -> Result<(), String> {
                 (0, 0, 720, 500),
                 1,
             );
+            DIAGNOSTICS.set(h);
             h
         };
         SetWindowTextW(GetDlgItem(hwnd, 1), wide(text).as_ptr());
@@ -726,6 +728,9 @@ pub fn diagnostics(text: &str) -> Result<(), String> {
 }
 unsafe extern "system" fn info_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_DESTROY {
+            DIAGNOSTICS.set(null_mut());
+        }
         if msg == WM_SIZE {
             let child = GetDlgItem(h, 1);
             if !child.is_null() {

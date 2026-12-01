@@ -302,7 +302,7 @@ impl Administration {
                     writeln!(data, "\n{}", state.selection.path.display()).ok();
                     state
                         .skin
-                        .write_snapshot(&mut data, state.tick)
+                        .write_diagnostics(&mut data, state.tick)
                         .map_err(|e| e.to_string())?;
                 }
                 snapshot.push_str(&String::from_utf8_lossy(&data).replace('\n', "\r\n"));

@@ -1016,6 +1016,25 @@ impl Skin {
         (resolved, file.map(str::to_owned))
     }
 
+    pub fn write_diagnostics(
+        &self,
+        output: &mut impl std::io::Write,
+        tick: u64,
+    ) -> std::io::Result<()> {
+        self.write_snapshot(output, tick)?;
+        let mut vars: Vec<_> = self.variables.iter().collect();
+        vars.sort_by_key(|(key, _)| *key);
+        for (key, value) in vars {
+            writeln!(output, "variable\t{key}\t{value}")?;
+        }
+        if let Some(host) = &self.plugins {
+            for module in host.loaded_modules() {
+                writeln!(output, "plugin\t{}", module.display())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn write_snapshot(
         &self,
         output: &mut impl std::io::Write,

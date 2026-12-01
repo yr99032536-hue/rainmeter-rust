@@ -320,6 +320,12 @@ impl PluginHost {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = variables;
     }
+    pub fn loaded_modules(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self.modules.borrow().keys().cloned().collect();
+        paths.sort();
+        paths
+    }
+
     pub fn drain_commands(&self) -> Vec<String> {
         std::mem::take(
             &mut *self
