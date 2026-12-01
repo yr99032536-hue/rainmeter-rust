@@ -134,3 +134,26 @@ impl MouseActions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleared_events_pass_through_and_disabled_events_consume_input() {
+        let mut input = MouseActions::read(&Options::from([(
+            "middlemousedownaction".into(),
+            "!Hide".into(),
+        )]));
+        input.change("!disablemouseaction", "MiddleMouseDownAction");
+        assert_eq!(input.get(MouseAction::MiddleDown), Some("[]"));
+        input.change("!togglemouseaction", "MiddleMouseDownAction");
+        assert_eq!(input.get(MouseAction::MiddleDown), Some("!Hide"));
+        input.change("!clearmouseaction", "MiddleMouseDownAction");
+        assert_eq!(input.get(MouseAction::MiddleDown), None);
+        input.change("!enablemouseaction", "*");
+        assert_eq!(input.get(MouseAction::MiddleDown), Some("!Hide"));
+        input.change("!togglemouseaction", "MiddleMouseDownAction");
+        assert_eq!(input.get(MouseAction::MiddleDown), None);
+    }
+}

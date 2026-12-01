@@ -38,7 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const UPDATE_TIMER: usize = 1;
 const FADE_TIMER: usize = 2;
-const FIRST_DELAY_TIMER: usize = 3;
+const HOVER_CHECK_TIMER: usize = 3;
+const FIRST_DELAY_TIMER: usize = 4;
 const RUN_ACTIONS: u32 = WM_APP + 20;
 const SNAPSHOT_TRACE: u32 = WM_APP + 83;
 
@@ -192,7 +193,8 @@ enum ActionOrigin {
 
 struct Fade {
     start: std::time::Instant,
-    showing: bool,
+    from: u8,
+    to: u8,
 }
 
 struct Runtime<'a> {
@@ -219,8 +221,10 @@ impl Runtime<'_> {
         profile_trace: &mut Option<File>,
     ) -> Result<(), String> {
         if self.using_profile {
+            skin.fade_duration = selection.fade_duration;
             (selection.x, selection.y) = selection.placement.resolve((skin.width, skin.height));
         }
+        skin.set_screen_position(selection.x, selection.y);
         let changes = skin.refresh_actions();
         let opacity = changes.opacity.unwrap_or(selection.alpha);
         let size = (skin.width, skin.height);
@@ -395,14 +399,19 @@ impl Runtime<'_> {
                     move_window(state.window, x.saturating_add(dx), y.saturating_add(dy));
                 }
                 let (x, y) = window_position(state.window);
-                state.selection.x = x;
-                state.selection.y = y;
+                (state.selection.x, state.selection.y) = (x, y);
+                state.skin.set_screen_position(x, y);
+                let [sx, sy] = state.selection.placement.moved(
+                    (x, y),
+                    (state.skin.width, state.skin.height),
+                    state.selection.auto_select_screen,
+                );
                 if state.selection.save_position
                     && let Some(profile) = self.profile
                     && let Some(config) = self.config(&state.selection)
                 {
-                    let _ = write_ini(profile, &config, "WindowX", &x.to_string());
-                    let _ = write_ini(profile, &config, "WindowY", &y.to_string());
+                    let _ = write_ini(profile, &config, "WindowX", &sx);
+                    let _ = write_ini(profile, &config, "WindowY", &sy);
                 }
             }
         }
@@ -522,24 +531,25 @@ impl Runtime<'_> {
             }
             SkinEffect::Visibility { show, fade } => {
                 let state = &mut states[index];
-                let showing = show.unwrap_or_else(|| {
-                    state
-                        .fade
-                        .as_ref()
-                        .map_or(state.fade_hidden, |f| !f.showing)
-                });
+                let showing = show.unwrap_or(state.fade_hidden);
                 show_fade(state, showing, fade);
             }
             SkinEffect::Move(x, y) => {
                 move_window(source, x, y);
-                let sel = &mut states[index].selection;
+                let state = &mut states[index];
+                state.skin.set_screen_position(x, y);
+                let sel = &mut state.selection;
                 (sel.x, sel.y) = (x, y);
-                sel.placement = crate::skin::profile::Placement::pixels(x, y);
+                let [sx, sy] = sel.placement.moved(
+                    (x, y),
+                    (state.skin.width, state.skin.height),
+                    sel.auto_select_screen,
+                );
                 if sel.save_position
                     && let (Some(profile), Some(config)) = (self.profile, self.config(sel))
                 {
-                    write_ini(profile, &config, "WindowX", &x.to_string())?;
-                    write_ini(profile, &config, "WindowY", &y.to_string())?;
+                    write_ini(profile, &config, "WindowX", &sx)?;
+                    write_ini(profile, &config, "WindowY", &sy)?;
                 }
             }
             SkinEffect::Placement { position, anchor } => {
@@ -554,6 +564,7 @@ impl Runtime<'_> {
                     .resolve((state.skin.width, state.skin.height));
                 move_window(source, x, y);
                 (state.selection.x, state.selection.y) = (x, y);
+                state.skin.set_screen_position(x, y);
                 if let (Some(profile), Some(config)) = (self.profile, self.config(&state.selection))
                 {
                     for (pair, xkey, ykey) in [
@@ -579,6 +590,9 @@ impl Runtime<'_> {
                 *flag = if value == -1 { !*flag } else { value != 0 };
                 let enabled = *flag;
                 if key == "ClickThrough" {
+                    if enabled {
+                        state.ensure_alpha()?;
+                    }
                     unsafe {
                         let style = GetWindowLongPtrW(source, GWL_EXSTYLE);
                         let flag = WS_EX_TRANSPARENT as isize;
@@ -758,6 +772,7 @@ impl Runtime<'_> {
             if skin.blur.enabled || state.skin.blur.enabled {
                 skin.blur.apply(state.window);
             }
+            skin.fade_duration = selected.fade_duration;
             state.skin = skin;
             state.selection = selected;
             state.tick = 0;
@@ -889,6 +904,81 @@ fn write_ini(file: &Path, section: &str, key: &str, value: &str) -> Result<(), S
 }
 
 impl WindowState {
+    fn ensure_alpha(&mut self) -> Result<(), String> {
+        if self.alpha.is_some() {
+            return Ok(());
+        }
+        let mut alpha = AlphaSurface::new(self.skin.width, self.skin.height)?;
+        unsafe {
+            let style = GetWindowLongPtrW(self.window, GWL_EXSTYLE);
+            SetLastError(0);
+            if SetWindowLongPtrW(self.window, GWL_EXSTYLE, style | WS_EX_LAYERED as isize) == 0
+                && GetLastError() != 0
+            {
+                return Err(last_error("SetWindowLongPtrW"));
+            }
+        }
+        alpha.present(self.window, self.current_alpha(), &self.skin)?;
+        self.alpha = Some(alpha);
+        Ok(())
+    }
+
+    fn target_alpha(&self) -> u8 {
+        if self.fade_hidden {
+            return 0;
+        }
+        match (self.selection.on_hover, self.inside) {
+            (1, true) => 0,
+            (2, true) | (3, false) => 255,
+            _ => self.opacity,
+        }
+    }
+
+    fn current_alpha(&self) -> u8 {
+        self.fade.as_ref().map_or_else(
+            || self.target_alpha(),
+            |f| {
+                let t = (f.start.elapsed().as_secs_f32() * 1000.
+                    / self.skin.fade_duration.max(1) as f32)
+                    .clamp(0., 1.);
+                (f32::from(f.from) + (f32::from(f.to) - f32::from(f.from)) * t).round() as u8
+            },
+        )
+    }
+
+    fn transition(&mut self, from: u8, animate: bool) {
+        let to = self.target_alpha();
+        if (animate && from != to || to < 255)
+            && self.alpha.is_none()
+            && self.ensure_alpha().is_err()
+        {
+            return;
+        }
+        self.fade = None;
+        unsafe {
+            KillTimer(self.window, FADE_TIMER);
+            if animate && from != to && self.skin.fade_duration > 0 {
+                if let Some(alpha) = &self.alpha {
+                    let _ = alpha.submit(self.window, from);
+                    if SetTimer(self.window, FADE_TIMER, 15, None) != 0 {
+                        self.fade = Some(Fade {
+                            start: std::time::Instant::now(),
+                            from,
+                            to,
+                        });
+                        return;
+                    }
+                }
+            }
+            if let Some(alpha) = &self.alpha {
+                let _ = alpha.submit(self.window, to);
+            }
+            if self.fade_hidden {
+                ShowWindow(self.window, SW_HIDE);
+            }
+        }
+    }
+
     fn cancel_delays(&mut self) {
         for (timer, _) in self.delayed.drain() {
             unsafe {
@@ -952,21 +1042,8 @@ impl WindowState {
             return Ok(());
         }
         if let Some(opacity) = new_opacity {
-            if self.alpha.is_none() && opacity < 255 {
-                let alpha = AlphaSurface::new(self.skin.width, self.skin.height)?;
-                // SAFETY: The window and its state are live on this UI thread. Retain all
-                // existing extended style bits and distinguish a zero return from a failure.
-                unsafe {
-                    let style = GetWindowLongPtrW(self.window, GWL_EXSTYLE);
-                    SetLastError(0);
-                    if SetWindowLongPtrW(self.window, GWL_EXSTYLE, style | WS_EX_LAYERED as isize)
-                        == 0
-                        && GetLastError() != 0
-                    {
-                        return Err(last_error("SetWindowLongPtrW"));
-                    }
-                }
-                self.alpha = Some(alpha);
+            if opacity < 255 {
+                self.ensure_alpha()?;
             }
             self.opacity = opacity;
         }
@@ -988,9 +1065,9 @@ impl WindowState {
             }
             self.alpha_size = size;
         }
+        let opacity = self.current_alpha();
         if let Some(alpha) = &mut self.alpha {
             let skin = &self.skin;
-            let opacity = if self.fade_hidden { 0 } else { self.opacity };
             alpha.present(self.window, opacity, skin)?;
         } else {
             // SAFETY: The window belongs to the UI thread and remains alive through this call.
@@ -1016,7 +1093,20 @@ impl WindowState {
     fn mouse_over(&mut self, point: Option<(i32, i32)>) {
         let entering = point.is_some();
         if self.inside != entering {
+            let from = self.current_alpha();
             self.inside = entering;
+            if !self.fade_hidden && self.selection.on_hover != 0 {
+                self.transition(from, true);
+                if self.selection.on_hover == 1 {
+                    unsafe {
+                        if entering {
+                            SetTimer(self.window, HOVER_CHECK_TIMER, 100, None);
+                        } else {
+                            KillTimer(self.window, HOVER_CHECK_TIMER);
+                        }
+                    }
+                }
+            }
             let event = if entering {
                 MouseAction::Enter
             } else {
@@ -1104,6 +1194,8 @@ pub fn run() -> Result<(), String> {
             auto_select_screen: false,
             z: 0,
             alpha: 255,
+            on_hover: 0,
+            fade_duration: 250,
             click_through: false,
             draggable: true,
             save_position: true,
@@ -1506,23 +1598,27 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            WM_TIMER if wparam == HOVER_CHECK_TIMER && !state.is_null() => {
+                let (x, y) = cursor_position();
+                let (left, top) = window_position(window);
+                let state = &mut *state;
+                if x < left
+                    || y < top
+                    || x >= left.saturating_add(state.skin.width)
+                    || y >= top.saturating_add(state.skin.height)
+                {
+                    state.mouse_over(None);
+                }
+                0
+            }
             WM_TIMER if wparam == FADE_TIMER && !state.is_null() => {
                 let state = &mut *state;
                 if let Some(fade) = &state.fade {
-                    let progress = (fade.start.elapsed().as_secs_f32() * 1000.0
-                        / state.skin.fade_duration.max(1) as f32)
-                        .min(1.0);
-                    let visible = if fade.showing {
-                        progress
-                    } else {
-                        1.0 - progress
-                    };
+                    let value = state.current_alpha();
                     if let Some(alpha) = &state.alpha {
-                        let _ = alpha
-                            .submit(window, (f32::from(state.opacity) * visible).round() as u8);
+                        let _ = alpha.submit(window, value);
                     }
-                    if progress >= 1.0 {
-                        state.fade_hidden = !fade.showing;
+                    if fade.start.elapsed().as_millis() >= u128::from(state.skin.fade_duration) {
                         state.fade = None;
                         KillTimer(window, FADE_TIMER);
                         if state.fade_hidden {
@@ -1570,7 +1666,16 @@ unsafe extern "system" fn window_proc(
             }
             WM_MOUSELEAVE if !state.is_null() => {
                 (*state).hide_tooltip();
-                (*state).mouse_over(None);
+                let (x, y) = cursor_position();
+                let (left, top) = window_position(window);
+                if (*state).selection.on_hover != 1
+                    || x < left
+                    || y < top
+                    || x >= left.saturating_add((*state).skin.width)
+                    || y >= top.saturating_add((*state).skin.height)
+                {
+                    (*state).mouse_over(None);
+                }
                 0
             }
             WM_MOUSEHOVER if !state.is_null() => {
@@ -1897,34 +2002,14 @@ fn constrain_drag(window: HWND, rect: &mut RECT, selection: &Selection) {
 }
 
 fn show_fade(state: &mut WindowState, showing: bool, animate: bool) {
-    unsafe {
-        if animate
-            && state.skin.fade_duration > 0
-            && let Some(alpha) = &state.alpha
-        {
-            state.fade = Some(Fade {
-                start: std::time::Instant::now(),
-                showing,
-            });
-            if showing {
-                let _ = alpha.submit(state.window, 0);
-                ShowWindow(state.window, SW_SHOWNOACTIVATE);
-            }
-            if SetTimer(state.window, FADE_TIMER, 15, None) != 0 {
-                return;
-            }
+    let from = state.current_alpha();
+    state.fade_hidden = !showing;
+    if showing {
+        unsafe {
+            ShowWindow(state.window, SW_SHOWNOACTIVATE);
         }
-        state.fade = None;
-        state.fade_hidden = !showing;
-        KillTimer(state.window, FADE_TIMER);
-        if showing && let Some(alpha) = &state.alpha {
-            let _ = alpha.submit(state.window, state.opacity);
-        }
-        ShowWindow(
-            state.window,
-            if showing { SW_SHOWNOACTIVATE } else { SW_HIDE },
-        );
     }
+    state.transition(from, animate);
 }
 
 fn set_clipboard(window: HWND, text: &str) -> Result<(), String> {

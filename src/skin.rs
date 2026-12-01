@@ -1125,6 +1125,12 @@ impl Skin {
         self.plugins.take();
     }
 
+    pub fn set_screen_position(&mut self, x: i32, y: i32) {
+        self.variables
+            .insert("currentconfigx".into(), x.to_string());
+        self.variables
+            .insert("currentconfigy".into(), y.to_string());
+    }
     pub fn refresh_actions(&mut self) -> SkinChanges {
         self.apply_actions(&self.refresh.clone(), 0)
     }

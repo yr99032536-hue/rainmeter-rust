@@ -1,6 +1,11 @@
 use super::{ini, option};
 use std::fs;
 use std::path::{self, Path, PathBuf};
+use windows_sys::Win32::{
+    Foundation::{BOOL, LPARAM, POINT, RECT},
+    Graphics::Gdi::*,
+    UI::WindowsAndMessaging::*,
+};
 
 pub struct Profile {
     pub root: PathBuf,
@@ -17,6 +22,8 @@ pub struct Selection {
     pub placement: Placement,
     pub auto_select_screen: bool,
     pub alpha: u8,
+    pub on_hover: u8,
+    pub fade_duration: u32,
     pub click_through: bool,
     pub draggable: bool,
     pub save_position: bool,
@@ -108,6 +115,13 @@ impl Selection {
             auto_select_screen: option(options, "autoselectscreen", "0") != "0",
             z: coordinate_or(options, "alwaysontop", 0)?,
             alpha: coordinate_or(options, "alphavalue", 255)?.clamp(0, 255) as u8,
+            on_hover: coordinate_or(
+                options,
+                "onhover",
+                coordinate_or(options, "hideonmouseover", 0)?,
+            )?
+            .clamp(0, 3) as u8,
+            fade_duration: coordinate_or(options, "fadeduration", 250)?.max(0) as u32,
             click_through: option(options, "clickthrough", "0") == "1",
             draggable: option(options, "draggable", "1") != "0",
             save_position: option(options, "saveposition", "1") != "0",
@@ -316,12 +330,10 @@ impl Placement {
         *self = next;
         Ok(())
     }
-    pub fn resolve(&self, size: (i32, i32)) -> (i32, i32) {
-        use windows_sys::Win32::{
-            Foundation::{BOOL, LPARAM, RECT},
-            Graphics::Gdi::*,
-            UI::WindowsAndMessaging::*,
-        };
+    fn screens(&self, force: bool) -> Vec<(usize, RECT)> {
+        if !force && !self.window.iter().any(|c| c.monitor.is_some_and(|n| n > 0)) {
+            return Vec::new();
+        }
         unsafe extern "system" fn enumerate(
             h: HMONITOR,
             _: HDC,
@@ -347,54 +359,131 @@ impl Placement {
             1
         }
         let mut monitors = Vec::<(usize, RECT)>::new();
-        if self
-            .window
-            .iter()
-            .any(|c| c.monitor.is_some_and(|idx| idx > 0))
-        {
-            unsafe {
-                EnumDisplayMonitors(
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    Some(enumerate),
-                    &mut monitors as *mut _ as isize,
-                );
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(enumerate),
+                &mut monitors as *mut _ as isize,
+            );
+        }
+        monitors
+    }
+
+    fn axis(&self, i: usize, monitors: &[(usize, RECT)]) -> (i32, i32) {
+        let selected = self.window[i].monitor.or(self.window[1 - i].monitor);
+        if selected == Some(0) {
+            return unsafe {
+                if i == 0 {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    )
+                } else {
+                    (
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    )
+                }
+            };
+        }
+        if let Some((_, rect)) = monitors.iter().find(|(id, _)| Some(*id) == selected) {
+            if i == 0 {
+                (rect.left, rect.right - rect.left)
+            } else {
+                (rect.top, rect.bottom - rect.top)
+            }
+        } else {
+            (0, unsafe {
+                GetSystemMetrics(if i == 0 { SM_CXSCREEN } else { SM_CYSCREEN })
+            })
+        }
+    }
+
+    pub fn resolve(&self, size: (i32, i32)) -> (i32, i32) {
+        let monitors = self.screens(false);
+        let pixel = |i: usize, skin_extent| {
+            let (origin, extent) = self.axis(i, &monitors);
+            origin
+                .saturating_add(self.window[i].pixels(extent))
+                .saturating_sub(self.anchor[i].pixels(skin_extent))
+        };
+        (pixel(0, size.0), pixel(1, size.1))
+    }
+
+    pub fn moved(&mut self, position: (i32, i32), size: (i32, i32), auto: bool) -> [String; 2] {
+        let monitors = self.screens(auto);
+        if auto {
+            let center = POINT {
+                x: position.0.saturating_add(size.0 / 2),
+                y: position.1.saturating_add(size.1 / 2),
+            };
+            if let Some((index, _)) = monitors.iter().find(|(_, r)| {
+                center.x >= r.left && center.x < r.right && center.y >= r.top && center.y < r.bottom
+            }) {
+                for axis in &mut self.window {
+                    axis.monitor = Some(*index);
+                }
             }
         }
-        let pixels = |i: usize| {
-            let pos = self.window[i];
-            let selected = pos.monitor.or(self.window[1 - i].monitor);
-            let horizontal = i == 0;
-            let (origin, extent) = match selected {
-                Some(0) => unsafe {
-                    if horizontal {
-                        (
-                            GetSystemMetrics(SM_XVIRTUALSCREEN),
-                            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                        )
-                    } else {
-                        (
-                            GetSystemMetrics(SM_YVIRTUALSCREEN),
-                            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                        )
-                    }
-                },
-                Some(n) if monitors.iter().any(|(id, _)| *id == n) => {
-                    let rect = monitors.iter().find(|(id, _)| *id == n).unwrap().1;
-                    if horizontal {
-                        (rect.left, rect.right - rect.left)
-                    } else {
-                        (rect.top, rect.bottom - rect.top)
-                    }
-                }
-                _ => (0, unsafe {
-                    GetSystemMetrics(if horizontal { SM_CXSCREEN } else { SM_CYSCREEN })
-                }),
+        std::array::from_fn(|i| {
+            let (origin, extent) = self.axis(i, &monitors);
+            let (value, width) = if i == 0 {
+                (position.0, size.0)
+            } else {
+                (position.1, size.1)
             };
-            origin
-                .saturating_add(pos.pixels(extent))
-                .saturating_sub(self.anchor[i].pixels(if horizontal { size.0 } else { size.1 }))
-        };
-        (pixels(0), pixels(1))
+            let start = value
+                .saturating_sub(origin)
+                .saturating_add(self.anchor[i].pixels(width));
+            let axis = &mut self.window[i];
+            let px = if axis.from_end {
+                extent.saturating_sub(start)
+            } else {
+                start
+            };
+            axis.value = if axis.percent && extent != 0 {
+                100. * f64::from(px) / f64::from(extent)
+            } else {
+                f64::from(px)
+            };
+            let mut raw = if axis.percent {
+                format!("{:.5}%", axis.value)
+            } else {
+                px.to_string()
+            };
+            if axis.from_end {
+                raw.push(if i == 0 { 'R' } else { 'B' });
+            }
+            if let Some(n) = axis.monitor {
+                raw.push_str(&format!("@{n}"));
+            }
+            raw
+        })
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn percentage_and_far_edge_anchors_survive_move_and_restore() {
+        let mut settings = super::super::Options::from([
+            ("windowx".into(), "25%R".into()),
+            ("windowy".into(), "60B".into()),
+            ("anchorx".into(), "50%".into()),
+        ]);
+        let size = (92, 36);
+        let mut placement = Placement::read(&settings, (0, 0)).unwrap();
+        let moved = (301, -57);
+        let [x, y] = placement.moved(moved, size, false);
+        assert!(x.ends_with("%R"));
+        assert!(y.ends_with('B'));
+        settings.insert("windowx".into(), x);
+        settings.insert("windowy".into(), y);
+        let actual = Placement::read(&settings, (0, 0)).unwrap().resolve(size);
+        assert!((actual.0 - moved.0).abs() <= 1);
+        assert_eq!(actual.1, moved.1);
     }
 }
