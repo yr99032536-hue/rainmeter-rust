@@ -1,4 +1,4 @@
-use crate::skin::{InlineRange, InlineStyle, TextAlign};
+use crate::skin::{InlineRange, InlineStyle, TextAlign, VerticalAlign};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
@@ -29,6 +29,7 @@ pub struct AccurateFont {
 
 pub struct TextPaint {
     pub align: TextAlign,
+    pub vertical: VerticalAlign,
     pub color: [u8; 4],
     pub antialias: bool,
     pub clip: bool,
@@ -178,6 +179,11 @@ impl AccurateFont {
                 TextAlign::Left => dw::DWRITE_TEXT_ALIGNMENT_LEADING,
                 TextAlign::Center => dw::DWRITE_TEXT_ALIGNMENT_CENTER,
                 TextAlign::Right => dw::DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            layout.SetParagraphAlignment(match paint.vertical {
+                VerticalAlign::Top => dw::DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                VerticalAlign::Center => dw::DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                VerticalAlign::Bottom => dw::DWRITE_PARAGRAPH_ALIGNMENT_FAR,
             })?;
             let brush = target.CreateSolidColorBrush(&rgba(paint.color), None)?;
             for item in inline {

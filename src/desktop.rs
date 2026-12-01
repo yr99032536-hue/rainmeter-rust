@@ -3,7 +3,7 @@ use crate::layered::AlphaSurface;
 use crate::settings_watch::{DirectoryWatch, FileStamp};
 use crate::skin::{
     DelayedActions, InlineRange, InlineStyle, Meter, MeterKind, MouseAction, Profile, Selection,
-    Skin, SkinChanges, SkinEffect, TextAlign,
+    Skin, SkinChanges, SkinEffect, TextAlign, VerticalAlign,
 };
 use crate::tooltip::Tooltip;
 use std::cell::{Cell, RefCell};
@@ -2580,6 +2580,7 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
             bold,
             italic,
             align,
+            vertical,
             background,
             ..
         } => {
@@ -2593,6 +2594,7 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
                 bold: *bold,
                 italic: *italic,
                 align: *align,
+                vertical: *vertical,
             };
             if !text.is_empty()
                 && !accurate_font.as_ref().is_some_and(|font| {
@@ -2603,6 +2605,7 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
                         inline,
                         crate::accurate_text::TextPaint {
                             align: style.align,
+                            vertical: style.vertical,
                             color: style.color,
                             antialias: style.antialias,
                             clip: style.clip,
@@ -2651,6 +2654,7 @@ struct TextStyle<'a> {
     bold: bool,
     italic: bool,
     align: TextAlign,
+    vertical: VerticalAlign,
 }
 
 fn draw_text(dc: HDC, rect: &mut RECT, text: &str, style: TextStyle<'_>, inline: &[InlineRange]) {
@@ -2673,6 +2677,7 @@ fn draw_text(dc: HDC, rect: &mut RECT, text: &str, style: TextStyle<'_>, inline:
             let (start, end) = (pair[0], pair[1]);
             let mut run_style = TextStyle {
                 align: TextAlign::Left,
+                vertical: VerticalAlign::Top,
                 ..style
             };
             for rule in inline.iter().filter(|rule| rule.range.contains(&start)) {
@@ -2703,9 +2708,16 @@ fn draw_text(dc: HDC, rect: &mut RECT, text: &str, style: TextStyle<'_>, inline:
         TextAlign::Center => remaining / 2,
         TextAlign::Right => remaining,
     });
+    let text_top = rect.top.saturating_add(
+        style.vertical.offset(
+            rect.bottom
+                .saturating_sub(rect.top)
+                .saturating_sub(max_height),
+        ),
+    );
     for (text, style, (width, height)) in runs {
         let right = x.saturating_add(width);
-        let top = rect.top.saturating_add((max_height - height) * 3 / 4);
+        let top = text_top.saturating_add((max_height - height) * 3 / 4);
         let mut bounds = RECT {
             left: x,
             top,
@@ -2771,7 +2783,11 @@ fn draw_gdi_text(dc: HDC, rect: &mut RECT, text: &[u16], style: TextStyle<'_>) {
                 text.len() as i32,
                 rect,
                 align
-                    | DT_TOP
+                    | match style.vertical {
+                        VerticalAlign::Top => DT_TOP,
+                        VerticalAlign::Center => DT_VCENTER,
+                        VerticalAlign::Bottom => DT_BOTTOM,
+                    }
                     | DT_SINGLELINE
                     | DT_NOPREFIX
                     | if style.clip {

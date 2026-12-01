@@ -56,6 +56,9 @@ struct MeterView {
     width: i32,
     height: i32,
     align: super::TextAlign,
+    vertical: super::VerticalAlign,
+    visible: bool,
+    container: Option<String>,
 }
 
 const API: &str = r#"
@@ -93,12 +96,12 @@ Meter.GetOption = Measure.GetOption
 function Meter:GetW() return __geometry(self.key, 'W') end
 function Meter:GetH() return __geometry(self.key, 'H') end
 function Meter:GetX(abs) return __geometry(self.key, abs and 'AnchorX' or 'X') end
-function Meter:GetY() return __geometry(self.key, 'Y') end
+function Meter:GetY(abs) return __geometry(self.key, abs and 'AnchorY' or 'Y') end
 for _, key in ipairs({'X','Y','W','H'}) do
     Meter['Set'..key] = function(self, value) __setgeometry(self.key,key,value) end
 end
-function Meter:Hide() SKIN:Bang('!HideMeter', self.name) end
-function Meter:Show() SKIN:Bang('!ShowMeter', self.name) end
+function Meter:Hide() __setgeometry(self.key,'Visible',0) end
+function Meter:Show() __setgeometry(self.key,'Visible',1) end
 function Meter:SetText(text) SKIN:Bang('!SetOption', self.name, 'Text', text) end
 for _, key in ipairs({'X','Y','W','H'}) do
     SKIN['Get'..key] = function() return __geometry(nil,key) end
@@ -263,16 +266,23 @@ impl Script {
                         _ => None,
                     });
                 };
-                Ok(view.meters.get(&name).map(|m| match key.as_str() {
-                    "X" => match m.align {
-                        super::TextAlign::Left => m.x,
-                        super::TextAlign::Center => m.x.saturating_sub(m.width / 2),
-                        super::TextAlign::Right => m.x.saturating_sub(m.width),
-                    },
-                    "AnchorX" => m.x,
-                    "Y" => m.y,
-                    "W" => m.width,
-                    _ => m.height,
+                Ok(view.meters.get(&name).map(|m| {
+                    let parent = m.container.as_ref().and_then(|n| view.meters.get(n));
+                    let x = parent.map_or(m.x, |p| p.x.saturating_add(m.x));
+                    let y = parent.map_or(m.y, |p| p.y.saturating_add(m.y));
+                    match key.as_str() {
+                        "X" => match m.align {
+                            super::TextAlign::Left => x,
+                            super::TextAlign::Center => x.saturating_sub(m.width / 2),
+                            super::TextAlign::Right => x.saturating_sub(m.width),
+                        },
+                        "AnchorX" => x,
+                        "Y" => y.saturating_sub(m.vertical.offset(m.height)),
+                        "AnchorY" => y,
+                        "W" if m.visible => m.width,
+                        "H" if m.visible => m.height,
+                        _ => 0,
+                    }
                 }))
             })?,
         )?;
@@ -289,6 +299,16 @@ impl Script {
                     "Y" => m.y = value,
                     "W" => m.width = value,
                     "H" => m.height = value,
+                    "Visible" => {
+                        m.visible = value != 0;
+                        let bang = if m.visible {
+                            "!ShowMeter"
+                        } else {
+                            "!HideMeter"
+                        };
+                        ctx.pending.push(Command::Bang(vec![bang.into(), name]));
+                        return Ok(());
+                    }
                     _ => return Ok(()),
                 }
                 ctx.pending.push(Command::Bang(vec![
@@ -537,9 +557,11 @@ pub(super) fn snapshot(skin: &Skin, tick: u64) -> Snapshot {
             .meters
             .iter()
             .map(|m| {
-                let align = match m.kind {
-                    super::MeterKind::Text { align, .. } => align,
-                    _ => super::TextAlign::Left,
+                let (align, vertical) = match m.kind {
+                    super::MeterKind::Text {
+                        align, vertical, ..
+                    } => (align, vertical),
+                    _ => (super::TextAlign::Left, super::VerticalAlign::Top),
                 };
                 (
                     m.name.clone(),
@@ -548,7 +570,10 @@ pub(super) fn snapshot(skin: &Skin, tick: u64) -> Snapshot {
                         y: m.y,
                         width: m.width,
                         height: m.height,
+                        visible: m.visible,
+                        container: m.container.clone(),
                         align,
+                        vertical,
                     },
                 )
             })
@@ -849,6 +874,11 @@ mod tests {
                 assert(SELF:GetOption("Joined") == "value=ok" and SELF:GetOption("Joined","",false) == "value=[Data]")
                 label=SKIN:GetMeter("Label")
                 assert(label and label:GetW() > 0 and not SKIN:GetMeter("Missing"))
+                assert(label:GetY(true) == 100 and label:GetY() == 80)
+                label:Hide()
+                assert(label:GetW() == 0 and label:GetH() == 0)
+                label:Show()
+                assert(label:GetH() == 20)
             end
             function Bump() count=count+SELF:GetNumberOption("Step",1) end
             function Update()
@@ -861,7 +891,7 @@ mod tests {
         let mut skin = Skin::from_ini(&format!(
             "[Data]\nMeasure=String\nString=ok\n\
             [Script]\nMeasure=Script\nScriptFile={}\nStart=5\nStep=2\nJoined=value=[Data]\n[Numeric]\nMeasure=Calc\nFormula=20\nMinValue=5\nMaxValue=45\n\
-            [Large]\nW=72\n[Label]\nMeter=String\nText=uninitialized",
+            [Large]\nW=72\n[Label]\nMeter=String\nStringAlign=LeftBottom\nY=100\nH=20\nText=uninitialized",
             path.display()
         ))
         .unwrap();

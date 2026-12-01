@@ -276,11 +276,15 @@ impl Meter {
 
     pub fn bounds(&self) -> RECT {
         let left = self.left();
+        let top = match self.kind {
+            MeterKind::Text { vertical, .. } => self.y.saturating_sub(vertical.offset(self.height)),
+            _ => self.y,
+        };
         RECT {
             left,
-            top: self.y,
+            top,
             right: left.saturating_add(self.width),
-            bottom: self.y.saturating_add(self.height),
+            bottom: top.saturating_add(self.height),
         }
     }
 
@@ -462,6 +466,7 @@ pub enum MeterKind {
         bold: bool,
         italic: bool,
         align: TextAlign,
+        vertical: VerticalAlign,
         background: Color,
     },
     Box {
@@ -495,15 +500,39 @@ pub enum TextAlign {
     Right,
 }
 
-impl TextAlign {
-    fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "left" => Some(Self::Left),
-            "center" => Some(Self::Center),
-            "right" => Some(Self::Right),
-            _ => None,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Top,
+    Center,
+    Bottom,
+}
+
+impl VerticalAlign {
+    pub fn offset(self, height: i32) -> i32 {
+        match self {
+            Self::Top => 0,
+            Self::Center => height / 2,
+            Self::Bottom => height,
         }
     }
+}
+
+fn text_alignment(value: &str) -> Option<(TextAlign, VerticalAlign)> {
+    let name = value.trim().to_ascii_lowercase();
+    let (align, suffix) = if let Some(s) = name.strip_prefix("left") {
+        (TextAlign::Left, s)
+    } else if let Some(s) = name.strip_prefix("center") {
+        (TextAlign::Center, s)
+    } else {
+        (TextAlign::Right, name.strip_prefix("right")?)
+    };
+    let vertical = match suffix {
+        "" | "top" => VerticalAlign::Top,
+        "center" => VerticalAlign::Center,
+        "bottom" => VerticalAlign::Bottom,
+        _ => return None,
+    };
+    Some((align, vertical))
 }
 
 pub struct Rotation {
@@ -1824,10 +1853,15 @@ impl Skin {
                                     meter.position[axis] = position;
                                 }
                             }
-                            (MeterKind::Text { align, .. }, "stringalign") => {
-                                if let Some(next) = TextAlign::parse(value) {
-                                    position_changed |= *align != next;
-                                    *align = next;
+                            (
+                                MeterKind::Text {
+                                    align, vertical, ..
+                                },
+                                "stringalign",
+                            ) => {
+                                if let Some(next) = text_alignment(value) {
+                                    position_changed |= (*align, *vertical) != next;
+                                    (*align, *vertical) = next;
                                 }
                             }
                             (MeterKind::RoundLine { line, .. }, "linecolor") => {
@@ -3047,8 +3081,8 @@ fn parse_meter(
                 .unwrap_or_else(|| crate::desktop::text_extent(&text, size, face, bold, italic));
             let width = integer_option(options, "w", natural_width)?;
             let height = integer_option(options, "h", natural_height)?;
-            let align =
-                TextAlign::parse(option(options, "stringalign", "")).unwrap_or(TextAlign::Left);
+            let (align, vertical) = text_alignment(option(options, "stringalign", ""))
+                .unwrap_or((TextAlign::Left, VerticalAlign::Top));
             let kind = MeterKind::Text {
                 text,
                 size,
@@ -3063,6 +3097,7 @@ fn parse_meter(
                 bold,
                 italic,
                 align,
+                vertical,
                 background,
             };
             let binding = if pieces
