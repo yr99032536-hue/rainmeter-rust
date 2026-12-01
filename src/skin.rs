@@ -1395,6 +1395,17 @@ impl Skin {
         self.resume_actions(DelayedActions(actions::commands(action)), tick)
     }
 
+    pub fn apply_external_actions(&mut self, command: &str, tick: u64) -> SkinChanges {
+        let commands = actions::commands(command)
+            .into_iter()
+            .map(|entry| match entry {
+                actions::Command::Bang(args) => actions::Command::ExternalBang(args),
+                other => other,
+            })
+            .collect();
+        self.resume_actions(DelayedActions(commands), tick)
+    }
+
     pub fn resume_actions(&mut self, commands: DelayedActions, tick: u64) -> SkinChanges {
         let mut changes = self.apply_commands(commands.0, tick);
         if self.script_templates.is_some() {
@@ -1424,7 +1435,10 @@ impl Skin {
         let mut position_changed = false;
         let mut pending = commands.into_iter();
         while let Some(action) = pending.next() {
-            let actions::Command::Bang(command) = action else {
+            let external = matches!(&action, actions::Command::ExternalBang(_));
+            let (actions::Command::Bang(command) | actions::Command::ExternalBang(command)) =
+                action
+            else {
                 if let actions::Command::Open(raw) = action
                     && let Some(raw) = self.open_target(&raw)
                 {
@@ -1439,6 +1453,36 @@ impl Skin {
             if let Some(legacy) = command.strip_prefix("!rainmeter") {
                 command = format!("!{legacy}");
             }
+            let legacy_measure;
+            let arguments = if let [request, tail @ ..] = arguments
+                && (command == "!pluginbang"
+                    || (command == "!commandmeasure" && tail.is_empty() && request.contains(' ')))
+            {
+                let (measure, value) = request.split_once(' ').unwrap_or((request, ""));
+                legacy_measure = [measure.to_owned(), value.to_owned()]
+                    .into_iter()
+                    .chain(tail.iter().cloned())
+                    .collect::<Vec<_>>();
+                command = "!commandmeasure".into();
+                legacy_measure.as_slice()
+            } else {
+                arguments
+            };
+            if external {
+                if let Some(route) = actions::route(&command, arguments, true) {
+                    changes.effects.push(route);
+                    continue;
+                }
+                // Without an originating skin these custom forms have no default target.
+                if matches!(
+                    (command.as_str(), arguments.len()),
+                    ("!deactivateconfig" | "!editskin" | "!skinmenu", 0)
+                        | ("!setwindowposition", 2 | 4)
+                        | ("!writekeyvalue", 3)
+                ) {
+                    continue;
+                }
+            }
             let expanded;
             let arguments = if arguments.iter().any(|arg| arg.contains('#')) {
                 expanded = arguments
@@ -1449,11 +1493,12 @@ impl Skin {
             } else {
                 arguments
             };
-            if let Some(route) = actions::route(&command, arguments) {
+            if let Some(route) = actions::route(&command, arguments, false) {
                 changes.effects.push(route);
                 continue;
             }
             match (command.as_str(), arguments) {
+                ("!lsboxhook", _) => {} // Deprecated upstream with an empty handler.
                 (
                     "!manage" | "!about" | "!traymenu" | "!loadlayout" | "!refreshapp" | "!quit"
                     | "!editskin" | "!log" | "!resetstats" | "!setwallpaper",
@@ -1769,19 +1814,6 @@ impl Skin {
                         changes.drawing_changed |= next.drawing_changed;
                         changes.effects.extend(next.effects);
                     }
-                }
-                ("!pluginbang", [request]) => {
-                    let (measure, value) = request.split_once(' ').unwrap_or((request, ""));
-                    let next = self.apply_commands(
-                        vec![actions::Command::Bang(vec![
-                            "!commandmeasure".into(),
-                            measure.to_owned(),
-                            value.trim_start().to_owned(),
-                        ])],
-                        tick,
-                    );
-                    changes.drawing_changed |= next.drawing_changed;
-                    changes.effects.extend(next.effects);
                 }
                 ("!commandmeasure", [measure, value, ..]) => {
                     if let Some(index) = self
@@ -3806,6 +3838,67 @@ mod tests {
                 .as_slice(),
             [SkinEffect::Activate { toggle: true, .. }]
         ));
+    }
+
+    #[test]
+    fn legacy_measure_commands_share_the_regular_command_and_target() {
+        let mut skin = Skin::from_ini("[Text]\nMeter=String\nText=sample").unwrap();
+        for (action, expected_target) in [
+            (r#"!CommandMeasure "Player Play Now""#, "*"),
+            (r#"!PluginBang "Player Play Now" Media"#, "Media"),
+            (r#"!CommandMeasure Player "Play Now" Media"#, "Media"),
+        ] {
+            let changes = skin.apply_external_actions(action, 1);
+            assert!(
+                matches!(changes.effects.as_slice(), [SkinEffect::Route { target, command, group: false }]
+                if target == expected_target && command == &["!commandmeasure", "Player", "Play Now"])
+            );
+        }
+    }
+
+    #[test]
+    fn external_broadcast_target_and_internal_skin_target_remain_distinct() {
+        let mut skin = Skin::from_ini("[Text]\nMeter=String\nText=sample").unwrap();
+        let internal = skin.apply_actions("!Hide", 1);
+        assert!(matches!(
+            internal.effects.as_slice(),
+            [SkinEffect::Visibility {
+                show: Some(false),
+                ..
+            }]
+        ));
+        for (command, target) in [
+            ("!Hide", "*"),
+            ("!RainmeterHide", "*"),
+            ("!Hide Target", "Target"),
+            ("!Hide \"\"", "*"),
+        ] {
+            let external = skin.apply_external_actions(command, 1);
+            assert!(
+                matches!(external.effects.as_slice(), [SkinEffect::Route { target: actual, group: false, command }] if actual == target && command == &["!hide"])
+            );
+        }
+        let group = skin.apply_external_actions("!HideGroup Desktop", 1);
+        assert!(
+            matches!(group.effects.as_slice(), [SkinEffect::Route {target, group: true, ..}] if target=="Desktop")
+        );
+        assert!(
+            skin.apply_external_actions("!DeactivateConfig", 1)
+                .effects
+                .is_empty()
+        );
+        assert!(
+            skin.apply_external_actions("!LsBoxHook", 1)
+                .effects
+                .is_empty()
+        );
+        let mut delayed = skin.apply_external_actions("[!Delay 20][!Hide]", 1);
+        let Some(SkinEffect::Delay(_, tail)) = delayed.effects.pop() else {
+            panic!("missing timer")
+        };
+        assert!(
+            matches!(skin.resume_actions(tail,2).effects.as_slice(), [SkinEffect::Route {target, ..}] if target=="*")
+        );
     }
 
     #[test]

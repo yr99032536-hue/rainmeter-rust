@@ -1,5 +1,6 @@
 pub(crate) enum Command {
     Bang(Vec<String>),
+    ExternalBang(Vec<String>),
     Open(String),
 }
 
@@ -48,7 +49,7 @@ pub(crate) fn commands(action: &str) -> Vec<Command> {
     commands
 }
 
-pub(super) fn route(verb: &str, args: &[String]) -> Option<super::SkinEffect> {
+pub(super) fn route(verb: &str, args: &[String], external: bool) -> Option<super::SkinEffect> {
     let (base, group) = match verb.strip_suffix("group") {
         Some(
             base @ ("!refresh" | "!update" | "!redraw" | "!hide" | "!show" | "!toggle"
@@ -92,7 +93,6 @@ pub(super) fn route(verb: &str, args: &[String]) -> Option<super::SkinEffect> {
         | "!unpausemeasure"
         | "!togglepausemeasure"
         | "!updatemeasure"
-        | "!pluginbang"
         | "!zpos"
         | "!changezpos"
         | "!clickthrough"
@@ -139,14 +139,34 @@ pub(super) fn route(verb: &str, args: &[String]) -> Option<super::SkinEffect> {
         }
         _ => return None,
     };
-    if args.len() != count + 1 || (!group && matches!(base, "!refresh" | "!deactivateconfig")) {
+    // Stock DoBang broadcasts ordinary commands when there is no originating skin.
+    // Group commands and custom handlers have their own targeting rules.
+    let ordinary = !group
+        && !matches!(
+            base,
+            "!deactivateconfig" | "!skinmenu" | "!setwindowposition"
+        );
+    let target = if external && ordinary && args.len() >= count {
+        args.get(count)
+            .filter(|target| !target.is_empty())
+            .map_or("*", String::as_str)
+    } else if args.len() == count + 1
+        && (group || !matches!(base, "!refresh" | "!deactivateconfig"))
+    {
+        let target = &args[count];
+        if ordinary && target.is_empty() {
+            "*"
+        } else {
+            target
+        }
+    } else {
         return None;
-    }
+    };
     let mut command = vec![base.to_owned()];
     command.extend_from_slice(&args[..count]);
     Some(super::SkinEffect::Route {
         command,
-        target: args[count].clone(),
+        target: target.to_owned(),
         group,
     })
 }

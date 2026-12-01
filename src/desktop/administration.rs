@@ -151,7 +151,8 @@ impl Administration {
         match event {
             Event::Command(command) => {
                 if let Some(s) = states.iter_mut().find(|s| !s.window.is_null()) {
-                    s.invoke(&command, true);
+                    let changes = s.skin.apply_external_actions(&command, s.tick);
+                    s.apply_changes(changes, ActionOrigin::User)?;
                 } else {
                     for cmd in crate::skin::actions::commands(&command) {
                         if let crate::skin::actions::Command::Bang(parts) = cmd
@@ -296,6 +297,7 @@ impl Administration {
         trace: &mut Option<File>,
     ) -> Result<(), String> {
         match verb {
+            "!lsboxhook" => {} // Deprecated; valid even with no active skins.
             "!quit" => unsafe { PostQuitMessage(0) },
             "!traymenu" => controller::tray_menu(),
             "!resetstats" => crate::skin::reset_network_stats(),
