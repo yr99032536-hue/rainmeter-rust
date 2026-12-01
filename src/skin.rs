@@ -578,7 +578,7 @@ struct Measure {
     paused: bool,
     paused_tick: u64,
     divider: i32,
-    substitutions: Vec<Substitution>,
+    substitutions: Option<std::rc::Rc<[Substitution]>>,
     dynamic_string: Option<Vec<TextPiece>>,
     action: Option<MeasureAction>,
 }
@@ -2325,10 +2325,13 @@ impl NumberFormat {
     }
 
     fn write(&self, output: &mut String, measure: &Measure, tick: u64) {
-        let mut value = measure.number(tick);
+        self.write_number(output, measure.number(tick), measure.min, measure.max);
+    }
+
+    fn write_number(&self, output: &mut String, mut value: f64, min: f64, max: f64) {
         let mut suffix = "";
         if self.percent {
-            value = measure.fraction(tick) * 100.0;
+            value = relative_value(value, min, max) * 100.0;
         } else if let Some(base) = self.base {
             suffix = " ";
             for unit in [" k", " M", " G", " T"] {
@@ -2497,53 +2500,62 @@ impl Measure {
     }
 
     fn fraction(&self, tick: u64) -> f64 {
-        if self.max <= self.min {
-            return 0.0;
+        relative_value(self.number(tick), self.min, self.max)
+    }
+
+    fn text_value(&self) -> Option<&str> {
+        match &self.kind {
+            MeasureKind::Text(text) | MeasureKind::Time { value: text, .. } => Some(text),
+            MeasureKind::Plugin { text, .. } => text.as_deref(),
+            MeasureKind::SystemVersion(text, _) => Some(text),
+            MeasureKind::Script(lua) => lua.text.as_deref(),
+            MeasureKind::WebParser(web) => Some(web.value()),
+            MeasureKind::Native(native) => native.text.as_deref(),
+            _ => None,
         }
-        ((self.number(tick) - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
     }
 
     fn write_text(&self, output: &mut String, tick: u64, format: impl Into<NumberFormat>) {
         let start = output.len();
-        match &self.kind {
-            MeasureKind::Text(text)
-            | MeasureKind::Time { value: text, .. }
-            | MeasureKind::Plugin {
-                text: Some(text), ..
-            } => output.push_str(text),
-            MeasureKind::SystemVersion(text, _) => output.push_str(text),
-            MeasureKind::Script(lua) if lua.text.is_some() => {
-                output.push_str(lua.text.as_deref().unwrap_or_default())
-            }
-            MeasureKind::WebParser(web) => output.push_str(web.value()),
-            MeasureKind::Native(native) if native.text.is_some() => {
-                output.push_str(native.text.as_deref().unwrap_or_default());
-            }
-            _ => {
-                format.into().write(output, self, tick);
-            }
+        if let Some(text) = self.text_value() {
+            output.push_str(text);
+        } else {
+            format.into().write(output, self, tick);
         }
-        for substitution in &self.substitutions {
-            let value = &output[start..];
-            let Substitution::Literal(from, to) = substitution else {
-                if let Substitution::Pattern(pattern, replacement) = substitution
-                    && let Ok(std::borrow::Cow::Owned(replaced)) =
-                        pattern.try_replacen(value, 0, replacement.as_str())
-                {
-                    output.truncate(start);
-                    output.push_str(&replaced);
-                }
-                continue;
-            };
-            if from.is_empty() {
-                if value.is_empty() {
-                    output.push_str(to);
-                }
-            } else if value.contains(from) {
-                let replaced = value.replace(from, to);
+        if let Some(rules) = &self.substitutions {
+            apply_substitutions(output, start, rules);
+        }
+    }
+}
+
+fn relative_value(value: f64, min: f64, max: f64) -> f64 {
+    if max == min {
+        return 1.0;
+    }
+    (value.min(max).max(min) - min) / (max - min)
+}
+
+fn apply_substitutions(output: &mut String, start: usize, rules: &[Substitution]) {
+    for substitution in rules {
+        let value = &output[start..];
+        let Substitution::Literal(from, to) = substitution else {
+            if let Substitution::Pattern(pattern, replacement) = substitution
+                && let Ok(std::borrow::Cow::Owned(replaced)) =
+                    pattern.try_replacen(value, 0, replacement.as_str())
+            {
                 output.truncate(start);
                 output.push_str(&replaced);
             }
+            continue;
+        };
+        if from.is_empty() {
+            if value.is_empty() {
+                output.push_str(to);
+            }
+        } else if value.contains(from) {
+            let replaced = value.replace(from, to);
+            output.truncate(start);
+            output.push_str(&replaced);
         }
     }
 }
@@ -2874,7 +2886,10 @@ enum Substitution {
     Pattern(Box<fancy_regex::Regex>, String),
 }
 
-fn parse_substitutions(source: &str, regexp: bool) -> Result<Vec<Substitution>, String> {
+fn parse_substitutions(
+    source: &str,
+    regexp: bool,
+) -> Result<Option<std::rc::Rc<[Substitution]>>, String> {
     let mut pairs = Vec::new();
     let mut start = 0;
     let mut quoted = false;
@@ -2887,6 +2902,9 @@ fn parse_substitutions(source: &str, regexp: bool) -> Result<Vec<Substitution>, 
         }
     }
     push_substitution(&mut pairs, &source[start..]);
+    if pairs.is_empty() {
+        return Ok(None);
+    }
     pairs
         .into_iter()
         .map(|(from, to)| {
@@ -2913,7 +2931,8 @@ fn parse_substitutions(source: &str, regexp: bool) -> Result<Vec<Substitution>, 
             }
             Ok(Substitution::Pattern(Box::new(pattern), replacement))
         })
-        .collect()
+        .collect::<Result<std::rc::Rc<[_]>, _>>()
+        .map(Some)
 }
 
 fn push_substitution(pairs: &mut Vec<(String, String)>, pair: &str) {

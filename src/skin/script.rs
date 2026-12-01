@@ -35,10 +35,19 @@ struct Context {
 
 #[derive(Default)]
 pub(super) struct Snapshot {
-    measures: HashMap<String, (f64, String)>,
+    measures: HashMap<String, MeasureView>,
     meters: HashMap<String, MeterView>,
     sections: Option<Rc<HashMap<String, Options>>>,
     window: [i32; 4],
+}
+
+struct MeasureView {
+    number: f64,
+    text: String,
+    string_measure: bool,
+    min: f64,
+    max: f64,
+    substitutions: Option<Rc<[super::Substitution]>>,
 }
 
 struct MeterView {
@@ -56,12 +65,23 @@ function SKIN:GetVariable(k, def) return __var(lower(k)) or def end
 function SKIN:ReplaceVariables(text) return __expand(text) end
 function SKIN:MakePathAbsolute(path) return __absolute(path) end
 function SKIN:ParseFormula(text) return __number(text) end
+local Measure = {}
+Measure.__index = Measure
 function SKIN:GetMeasure(name)
-    if not name or not __measure(lower(name), false) then return nil end
-    return { GetName = function() return name end,
-             GetValue = function() return __measure(lower(name), false) end,
-             GetStringValue = function() return __measure(lower(name), true) end }
+    if not name or __measure(lower(name), 'Value') == nil then return nil end
+    return setmetatable({name=name, key=lower(name)}, Measure)
 end
+function Measure:GetName() return self.name end
+for _, key in ipairs({'Value','RelativeValue','ValueRange','MinValue','MaxValue'}) do
+    Measure['Get'..key] = function(self) return __measure(self.key, key) end
+end
+function Measure:GetStringValue(auto,scale,decimals,percent)
+    return __measuretext(self.key, auto or 0, scale or 1, decimals or 0, not not percent)
+end
+function Measure:GetOption(k, def, replace) return __option(self.key, lower(k), tostring(def or ''), replace ~= false) end
+function Measure:GetNumberOption(k, def) return __number(self:GetOption(k)) or def or 0 end
+function Measure:Disable() SKIN:Bang('!DisableMeasure',self.name) end
+function Measure:Enable() SKIN:Bang('!EnableMeasure',self.name) end
 local Meter = {}
 Meter.__index = Meter
 function SKIN:GetMeter(name)
@@ -69,7 +89,7 @@ function SKIN:GetMeter(name)
     return setmetatable({name=name, key=lower(name)}, Meter)
 end
 function Meter:GetName() return self.name end
-function Meter:GetOption(k, def, replace) return __meteroption(self.key, lower(k), def or '', replace ~= false) end
+Meter.GetOption = Measure.GetOption
 function Meter:GetW() return __geometry(self.key, 'W') end
 function Meter:GetH() return __geometry(self.key, 'H') end
 function Meter:GetX(abs) return __geometry(self.key, abs and 'AnchorX' or 'X') end
@@ -85,14 +105,7 @@ for _, key in ipairs({'X','Y','W','H'}) do
 end
 function SKIN:MoveWindow(x,y) return SKIN:Bang('!Move',x,y) end
 function SKIN:Bang(...) return __bang(...) end
-SELF = {}
-function SELF:GetOption(k, def) return __expand(__options[lower(k)] or def or '') end
-function SELF:GetNumberOption(k, def)
-    local raw = __options[lower(k)]
-    if not raw or raw == '' then return def or 0 end
-    return __number(__expand(raw)) or def or 0
-end
-function SELF:GetName() return __name end
+SELF = setmetatable({name=__name, key=lower(__name)}, Measure)
 io = {}
 function io.open(path, mode)
     if mode and mode ~= 'r' and mode ~= 'rb' then return nil, 'read-only skin file' end
@@ -153,10 +166,6 @@ impl Script {
         for key in ["loadfile", "dofile", "load", "loadstring"] {
             globals.raw_set(key, Value::Nil)?;
         }
-        globals.set(
-            "__options",
-            lua.create_table_from(options.iter().map(|(k, v)| (k.as_str(), v.as_str())))?,
-        )?;
         globals.set("__name", name)?;
         globals.set(
             "__var",
@@ -185,19 +194,60 @@ impl Script {
         )?;
         globals.set(
             "__measure",
-            lua.create_function(|lua, (name, as_text): (String, bool)| {
-                match lua
-                    .app_data_ref::<Context>()
-                    .unwrap()
+            lua.create_function(|lua, (name, key): (String, String)| {
+                let ctx = lua.app_data_ref::<Context>().unwrap();
+                Ok(ctx
                     .snapshot
                     .measures
                     .get(&name)
-                {
-                    Some((_, text)) if as_text => Ok(Value::String(lua.create_string(text)?)),
-                    Some((n, _)) => Ok(Value::Number(*n)),
-                    None => Ok(Value::Nil),
-                }
+                    .map(|m| match key.as_str() {
+                        "Value" => m.number,
+                        "RelativeValue" => super::relative_value(m.number, m.min, m.max),
+                        "ValueRange" => m.max - m.min,
+                        "MinValue" => m.min,
+                        _ => m.max,
+                    }))
             })?,
+        )?;
+        globals.set(
+            "__measuretext",
+            lua.create_function(
+                |lua, (name, auto, scale, decimals, percent): (String, i32, f64, i32, bool)| {
+                    let ctx = lua.app_data_ref::<Context>().unwrap();
+                    let Some(m) = ctx.snapshot.measures.get(&name) else {
+                        return Ok(None);
+                    };
+                    if m.string_measure || (auto == 0 && scale == 1.0 && decimals == 0 && !percent)
+                    {
+                        return Ok(Some(m.text.clone()));
+                    }
+                    let trim = decimals == -1 && auto == 0 && !percent;
+                    let format = super::NumberFormat {
+                        decimals: if trim {
+                            5
+                        } else {
+                            decimals.clamp(0, 16) as usize
+                        },
+                        scale,
+                        percent,
+                        base: match auto {
+                            0 => None,
+                            2 | 102 => Some(1000.0),
+                            _ => Some(1024.0),
+                        },
+                        force_kilo: matches!(auto, 101 | 102),
+                    };
+                    let mut result = String::new();
+                    format.write_number(&mut result, m.number, m.min, m.max);
+                    if trim && result.contains('.') {
+                        result.truncate(result.trim_end_matches('0').trim_end_matches('.').len());
+                    }
+                    if let Some(rules) = &m.substitutions {
+                        super::apply_substitutions(&mut result, 0, rules);
+                    }
+                    Ok(Some(result))
+                },
+            )?,
         )?;
         globals.set(
             "__geometry",
@@ -251,7 +301,7 @@ impl Script {
             })?,
         )?;
         globals.set(
-            "__meteroption",
+            "__option",
             lua.create_function(
                 |lua, (name, key, default, replace): (String, String, String, bool)| {
                     let ctx = lua.app_data_ref::<Context>().unwrap();
@@ -271,11 +321,12 @@ impl Script {
                             let Some(end) = result[pos + 1..].find(']').map(|p| pos + 1 + p) else {
                                 break;
                             };
-                            if let Some((_, value)) = ctx
+                            if let Some(measure) = ctx
                                 .snapshot
                                 .measures
                                 .get(&result[pos + 1..end].to_ascii_lowercase())
                             {
+                                let value = &measure.text;
                                 result.replace_range(pos..=end, value);
                                 start = pos + value.len();
                             } else {
@@ -469,7 +520,17 @@ pub(super) fn snapshot(skin: &Skin, tick: u64) -> Snapshot {
             .map(|m| {
                 let mut text = String::new();
                 m.write_text(&mut text, tick, 0);
-                (m.name.clone(), (m.number(tick), text))
+                (
+                    m.name.clone(),
+                    MeasureView {
+                        number: m.number(tick),
+                        min: m.min,
+                        max: m.max,
+                        string_measure: m.text_value().is_some(),
+                        substitutions: m.substitutions.clone(),
+                        text,
+                    },
+                )
             })
             .collect(),
         meters: skin
@@ -683,14 +744,10 @@ impl Skin {
                 section.insert(key.clone(), value.to_owned());
             }
             if let super::MeasureKind::Script(lua) = &mut self.measures[index].kind {
-                lua.options.insert(key.clone(), value.to_owned());
-                if let Err(err) = lua
-                    .lua
-                    .globals()
-                    .get::<Table>("__options")
-                    .and_then(|t| t.set(key, value))
-                {
-                    self.script_error = Some(err.to_string());
+                if value.is_empty() {
+                    lua.options.remove(&key);
+                } else {
+                    lua.options.insert(key, value.to_owned());
                 }
                 return true;
             }
@@ -783,6 +840,13 @@ mod tests {
             function Initialize()
                 count=tonumber(PROPERTIES.Start)
                 source=SKIN:GetMeasure("Data")
+                local numeric=SKIN:GetMeasure("Numeric")
+                assert(numeric:GetMinValue() == 5 and numeric:GetMaxValue() == 45)
+                assert(numeric:GetValueRange() == 40 and numeric:GetRelativeValue() == 0.375)
+                assert(numeric:GetStringValue(0,2,2) == "10.00")
+                assert(numeric:GetStringValue(0,1,1,true) == "37.5")
+                assert(numeric:GetNumberOption("MinValue") == 5)
+                assert(SELF:GetOption("Joined") == "value=ok" and SELF:GetOption("Joined","",false) == "value=[Data]")
                 label=SKIN:GetMeter("Label")
                 assert(label and label:GetW() > 0 and not SKIN:GetMeter("Missing"))
             end
@@ -796,7 +860,7 @@ mod tests {
         .unwrap();
         let mut skin = Skin::from_ini(&format!(
             "[Data]\nMeasure=String\nString=ok\n\
-            [Script]\nMeasure=Script\nScriptFile={}\nStart=5\nStep=2\n\
+            [Script]\nMeasure=Script\nScriptFile={}\nStart=5\nStep=2\nJoined=value=[Data]\n[Numeric]\nMeasure=Calc\nFormula=20\nMinValue=5\nMaxValue=45\n\
             [Large]\nW=72\n[Label]\nMeter=String\nText=uninitialized",
             path.display()
         ))
