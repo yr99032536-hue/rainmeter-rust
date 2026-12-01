@@ -1,4 +1,4 @@
-use super::{Measure, Options, Skin, actions, expand_variables, formula, parse_number};
+use super::{Options, Skin, actions, expand_variables, formula, parse_number};
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, Variadic, VmState,
 };
@@ -29,8 +29,24 @@ pub(super) struct Script {
 #[derive(Default)]
 struct Context {
     variables: Options,
-    measures: HashMap<String, (f64, String)>,
+    snapshot: Snapshot,
     pending: Vec<Command>,
+}
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    measures: HashMap<String, (f64, String)>,
+    meters: HashMap<String, MeterView>,
+    sections: Option<Rc<HashMap<String, Options>>>,
+    window: [i32; 4],
+}
+
+struct MeterView {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    align: super::TextAlign,
 }
 
 const API: &str = r#"
@@ -46,6 +62,28 @@ function SKIN:GetMeasure(name)
              GetValue = function() return __measure(lower(name), false) end,
              GetStringValue = function() return __measure(lower(name), true) end }
 end
+local Meter = {}
+Meter.__index = Meter
+function SKIN:GetMeter(name)
+    if not name or __geometry(lower(name), 'W') == nil then return nil end
+    return setmetatable({name=name, key=lower(name)}, Meter)
+end
+function Meter:GetName() return self.name end
+function Meter:GetOption(k, def, replace) return __meteroption(self.key, lower(k), def or '', replace ~= false) end
+function Meter:GetW() return __geometry(self.key, 'W') end
+function Meter:GetH() return __geometry(self.key, 'H') end
+function Meter:GetX(abs) return __geometry(self.key, abs and 'AnchorX' or 'X') end
+function Meter:GetY() return __geometry(self.key, 'Y') end
+for _, key in ipairs({'X','Y','W','H'}) do
+    Meter['Set'..key] = function(self, value) __setgeometry(self.key,key,value) end
+end
+function Meter:Hide() SKIN:Bang('!HideMeter', self.name) end
+function Meter:Show() SKIN:Bang('!ShowMeter', self.name) end
+function Meter:SetText(text) SKIN:Bang('!SetOption', self.name, 'Text', text) end
+for _, key in ipairs({'X','Y','W','H'}) do
+    SKIN['Get'..key] = function() return __geometry(nil,key) end
+end
+function SKIN:MoveWindow(x,y) return SKIN:Bang('!Move',x,y) end
 function SKIN:Bang(...) return __bang(...) end
 SELF = {}
 function SELF:GetOption(k, def) return __expand(__options[lower(k)] or def or '') end
@@ -148,12 +186,106 @@ impl Script {
         globals.set(
             "__measure",
             lua.create_function(|lua, (name, as_text): (String, bool)| {
-                match lua.app_data_ref::<Context>().unwrap().measures.get(&name) {
+                match lua
+                    .app_data_ref::<Context>()
+                    .unwrap()
+                    .snapshot
+                    .measures
+                    .get(&name)
+                {
                     Some((_, text)) if as_text => Ok(Value::String(lua.create_string(text)?)),
                     Some((n, _)) => Ok(Value::Number(*n)),
                     None => Ok(Value::Nil),
                 }
             })?,
+        )?;
+        globals.set(
+            "__geometry",
+            lua.create_function(|lua, (name, key): (Option<String>, String)| {
+                let ctx = lua.app_data_ref::<Context>().unwrap();
+                let view = &ctx.snapshot;
+                let Some(name) = name else {
+                    return Ok(match key.as_str() {
+                        "X" => Some(view.window[0]),
+                        "Y" => Some(view.window[1]),
+                        "W" => Some(view.window[2]),
+                        "H" => Some(view.window[3]),
+                        _ => None,
+                    });
+                };
+                Ok(view.meters.get(&name).map(|m| match key.as_str() {
+                    "X" => match m.align {
+                        super::TextAlign::Left => m.x,
+                        super::TextAlign::Center => m.x.saturating_sub(m.width / 2),
+                        super::TextAlign::Right => m.x.saturating_sub(m.width),
+                    },
+                    "AnchorX" => m.x,
+                    "Y" => m.y,
+                    "W" => m.width,
+                    _ => m.height,
+                }))
+            })?,
+        )?;
+        globals.set(
+            "__setgeometry",
+            lua.create_function(|lua, (name, key, value): (String, String, f64)| {
+                let mut ctx = lua.app_data_mut::<Context>().unwrap();
+                let Some(m) = ctx.snapshot.meters.get_mut(&name) else {
+                    return Ok(());
+                };
+                let value = value as i32;
+                match key.as_str() {
+                    "X" => m.x = value,
+                    "Y" => m.y = value,
+                    "W" => m.width = value,
+                    "H" => m.height = value,
+                    _ => return Ok(()),
+                }
+                ctx.pending.push(Command::Bang(vec![
+                    "!SetOption".into(),
+                    name,
+                    key,
+                    value.to_string(),
+                ]));
+                Ok(())
+            })?,
+        )?;
+        globals.set(
+            "__meteroption",
+            lua.create_function(
+                |lua, (name, key, default, replace): (String, String, String, bool)| {
+                    let ctx = lua.app_data_ref::<Context>().unwrap();
+                    let Some(sections) = &ctx.snapshot.sections else {
+                        return Ok(default);
+                    };
+                    let Some(raw) = sections.get(&name) else {
+                        return Ok(default);
+                    };
+                    let values = super::styled_meter_options(&name, raw, &ctx.variables, |s| {
+                        sections.get(s)
+                    });
+                    let mut result = values.get(&key).cloned().unwrap_or(default);
+                    if replace {
+                        let mut start = 0;
+                        while let Some(pos) = result[start..].find('[').map(|p| start + p) {
+                            let Some(end) = result[pos + 1..].find(']').map(|p| pos + 1 + p) else {
+                                break;
+                            };
+                            if let Some((_, value)) = ctx
+                                .snapshot
+                                .measures
+                                .get(&result[pos + 1..end].to_ascii_lowercase())
+                            {
+                                result.replace_range(pos..=end, value);
+                                start = pos + value.len();
+                            } else {
+                                start = end + 1;
+                            }
+                        }
+                    }
+                    Ok(result)
+                },
+            )?,
         )?;
         let base = folder.to_owned();
         globals.set(
@@ -229,10 +361,10 @@ impl Script {
         self.chunk.is_some()
     }
 
-    fn context(&self, variables: &Options, snapshot: HashMap<String, (f64, String)>) {
+    fn context(&self, variables: &Options, snapshot: Snapshot) {
         let mut host = self.lua.app_data_mut::<Context>().unwrap();
         host.variables.clone_from(variables);
-        host.measures = snapshot;
+        host.snapshot = snapshot;
         self.fuel.set(1000);
     }
 
@@ -284,7 +416,7 @@ impl Script {
     pub(super) fn sample(
         &mut self,
         variables: &Options,
-        snapshot: HashMap<String, (f64, String)>,
+        snapshot: Snapshot,
         due: bool,
     ) -> Result<Vec<Command>, String> {
         self.context(variables, snapshot);
@@ -299,7 +431,7 @@ impl Script {
         &mut self,
         expression: &str,
         variables: &Options,
-        values: HashMap<String, (f64, String)>,
+        values: Snapshot,
     ) -> Result<(), String> {
         if self.chunk.is_some() {
             self.initial_commands.push(expression.to_owned());
@@ -318,15 +450,54 @@ impl Script {
     }
 }
 
-pub(super) fn snapshot(measures: &[Measure], tick: u64) -> HashMap<String, (f64, String)> {
-    measures
-        .iter()
-        .map(|m| {
-            let mut text = String::new();
-            m.write_text(&mut text, tick, 0);
-            (m.name.clone(), (m.number(tick), text))
-        })
-        .collect()
+pub(super) fn snapshot(skin: &Skin, tick: u64) -> Snapshot {
+    let mut rect = windows_sys::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if !skin.window.is_null() {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(skin.window, &mut rect)
+        };
+    }
+    Snapshot {
+        measures: skin
+            .measures
+            .iter()
+            .map(|m| {
+                let mut text = String::new();
+                m.write_text(&mut text, tick, 0);
+                (m.name.clone(), (m.number(tick), text))
+            })
+            .collect(),
+        meters: skin
+            .meters
+            .iter()
+            .map(|m| {
+                let align = match m.kind {
+                    super::MeterKind::Text { align, .. } => align,
+                    _ => super::TextAlign::Left,
+                };
+                (
+                    m.name.clone(),
+                    MeterView {
+                        x: m.x,
+                        y: m.y,
+                        width: m.width,
+                        height: m.height,
+                        align,
+                    },
+                )
+            })
+            .collect(),
+        sections: skin
+            .script_templates
+            .as_ref()
+            .map(|cache| Rc::clone(&cache.sections)),
+        window: [rect.left, rect.top, skin.width, skin.height],
+    }
 }
 
 impl Skin {
@@ -352,7 +523,7 @@ impl Skin {
 
 pub(super) struct Templates {
     path: PathBuf,
-    sections: HashMap<String, Options>,
+    sections: Rc<HashMap<String, Options>>,
     names: HashMap<String, usize>,
     accurate: bool,
     fonts: Option<PathBuf>,
@@ -372,7 +543,8 @@ impl Templates {
             sections: sections
                 .iter()
                 .map(|s| (s.name.clone(), s.options.clone()))
-                .collect(),
+                .collect::<HashMap<_, _>>()
+                .into(),
             names: names.clone(),
             accurate,
             fonts,
@@ -384,7 +556,7 @@ impl Templates {
 impl Skin {
     pub(super) fn script_variable_changed(&mut self, _: &str) {
         if let Some(cache) = &mut self.script_templates {
-            for (name, options) in &cache.sections {
+            for (name, options) in cache.sections.iter() {
                 if options.contains_key("meter")
                     && super::option(options, "dynamicvariables", "0") == "1"
                 {
@@ -400,7 +572,7 @@ impl Skin {
         };
         let name = name.to_ascii_lowercase();
         let key = key.to_ascii_lowercase();
-        let Some(section) = cache.sections.get_mut(&name) else {
+        let Some(section) = Rc::make_mut(&mut cache.sections).get_mut(&name) else {
             return false;
         };
         if section.contains_key("meter") {
@@ -415,9 +587,10 @@ impl Skin {
             return true;
         }
         if key == "formula" && super::option(section, "measure", "").eq_ignore_ascii_case("calc") {
-            match formula::Expression::parse(
+            match formula::Expression::calc(
                 &expand_variables(value, &self.variables, 0),
                 &cache.names,
+                section,
             ) {
                 Ok(formula::Expression::Literal(v)) => {
                     self.measures[cache.names[&name]].kind = super::MeasureKind::Number(v)
@@ -515,6 +688,8 @@ mod tests {
             function Initialize()
                 count=tonumber(PROPERTIES.Start)
                 source=SKIN:GetMeasure("Data")
+                label=SKIN:GetMeter("Label")
+                assert(label and label:GetW() > 0 and not SKIN:GetMeter("Missing"))
             end
             function Bump() count=count+SELF:GetNumberOption("Step",1) end
             function Update()

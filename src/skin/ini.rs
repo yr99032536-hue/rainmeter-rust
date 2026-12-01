@@ -110,7 +110,9 @@ impl IniReader {
                             .cloned()
                     });
                     let name = expand_variables(&value, &self.variables(), 0);
-                    let include = path.parent().unwrap_or_else(|| Path::new(".")).join(name);
+                    let include = path.parent().unwrap_or_else(|| Path::new(".")).join(
+                        crate::external_open::expand_env(&name).unwrap_or_else(|_| name.into()),
+                    );
                     let result = path::absolute(&include)
                         .map_err(|error| error.to_string())
                         .and_then(|include| self.read_file(&include, before.as_deref()));

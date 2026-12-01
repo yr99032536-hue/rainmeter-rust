@@ -1,9 +1,55 @@
-use std::collections::HashMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    hash::{BuildHasher, RandomState},
+    rc::Rc,
+};
+
+pub(super) struct RandomNumbers {
+    low: i32,
+    high: i32,
+    unique: bool,
+    updated: bool,
+    remaining: RefCell<Vec<i32>>,
+    seed: RandomState,
+    counter: Cell<u64>,
+}
+
+impl RandomNumbers {
+    fn index(&self, range: u64) -> u64 {
+        let cutoff = range.wrapping_neg() % range;
+        loop {
+            let counter = self.counter.get();
+            self.counter.set(counter.wrapping_add(1));
+            let sample = self.seed.hash_one(counter);
+            if sample >= cutoff {
+                return sample % range;
+            }
+        }
+    }
+
+    fn next(&self) -> f64 {
+        if self.low >= self.high {
+            return f64::from(self.low);
+        }
+        let range = (i64::from(self.high) - i64::from(self.low) + 1) as u64;
+        if self.unique && range <= 65535 {
+            let mut remaining = self.remaining.borrow_mut();
+            if remaining.is_empty() {
+                remaining.extend(self.low..=self.high);
+            }
+            let index = self.index(remaining.len() as u64) as usize;
+            return f64::from(remaining.swap_remove(index));
+        }
+        (i64::from(self.low) + self.index(range) as i64) as f64
+    }
+}
 
 // Measure references are bound once. Reading a preceding measure sees its current update;
 // reading a later measure (or the Calc itself) sees its last completed update.
 pub(super) enum Expression {
     Literal(f64),
+    Random(Rc<RandomNumbers>),
     Counter,
     Measure(usize, bool),
     Unary(fn(f64) -> f64, Box<Expression>),
@@ -13,7 +59,40 @@ pub(super) enum Expression {
 
 impl Expression {
     pub(super) fn parse(source: &str, measures: &HashMap<String, usize>) -> Result<Self, String> {
+        Self::parse_with(source, measures, None)
+    }
+
+    pub(super) fn calc(
+        source: &str,
+        measures: &HashMap<String, usize>,
+        options: &super::Options,
+    ) -> Result<Self, String> {
+        if !source
+            .as_bytes()
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"random"))
+        {
+            return Self::parse(source, measures);
+        }
+        let random = Rc::new(RandomNumbers {
+            low: super::integer_option(options, "lowbound", 0)?,
+            high: super::integer_option(options, "highbound", 100)?,
+            unique: super::integer_option(options, "uniquerandom", 0)? != 0,
+            updated: super::integer_option(options, "updaterandom", 0)? != 0,
+            remaining: RefCell::default(),
+            seed: RandomState::new(),
+            counter: Cell::new(0),
+        });
+        Self::parse_with(source, measures, Some(random))
+    }
+
+    fn parse_with(
+        source: &str,
+        measures: &HashMap<String, usize>,
+        random: Option<Rc<RandomNumbers>>,
+    ) -> Result<Self, String> {
         let mut parser = Parser {
+            random,
             input: source.trim(),
             measures,
             depth: 0,
@@ -30,6 +109,7 @@ impl Expression {
         match self {
             Self::Literal(value) => *value,
             Self::Counter => counter,
+            Self::Random(source) => source.next(),
             Self::Measure(index, bracketed) => measure(*index, *bracketed),
             Self::Unary(op, arg) => op(arg.value(counter, measure)),
             Self::Binary(op, args) => op(
@@ -100,6 +180,7 @@ const OPERATORS: &[(&str, u8, Binary)] = &[
 ];
 
 struct Parser<'a> {
+    random: Option<Rc<RandomNumbers>>,
     input: &'a str,
     measures: &'a HashMap<String, usize>,
     depth: usize,
@@ -258,6 +339,17 @@ impl Parser<'_> {
 
     fn reference(&self, name: &str, bracketed: bool) -> Result<Expression, String> {
         let key = name.trim().to_ascii_lowercase();
+        if !bracketed
+            && key == "random"
+            && let Some(random) = &self.random
+            && (!random.updated || !self.measures.contains_key(&key))
+        {
+            return Ok(if random.updated {
+                Expression::Random(Rc::clone(random))
+            } else {
+                Expression::Literal(random.next())
+            });
+        }
         if let Some(&idx) = self.measures.get(&key) {
             return Ok(Expression::Measure(idx, bracketed));
         }
@@ -312,6 +404,27 @@ pub(super) fn text_number(input: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_respects_bounds_and_unique_cycles_inside_formulas() {
+        let mut options = super::super::Options::from([
+            ("lowbound".into(), "7".into()),
+            ("highbound".into(), "9".into()),
+            ("uniquerandom".into(), "1".into()),
+            ("updaterandom".into(), "1".into()),
+        ]);
+        let expr = Expression::calc("1 + Random", &HashMap::new(), &options).unwrap();
+        for _ in 0..2 {
+            let mut values = (0..3)
+                .map(|_| expr.value(0., &|_, _| 0.) as i32)
+                .collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values, [8, 9, 10]);
+        }
+        options.remove("updaterandom");
+        let fixed = Expression::calc("Random", &HashMap::new(), &options).unwrap();
+        assert_eq!(fixed.value(1., &|_, _| 0.), fixed.value(2., &|_, _| 0.));
+    }
 
     #[test]
     fn computes_position_and_size_types() {

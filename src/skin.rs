@@ -1399,7 +1399,7 @@ impl Skin {
                         .position(|candidate| candidate.name.eq_ignore_ascii_case(measure))
                     {
                         if matches!(self.measures[index].kind, MeasureKind::Script(_)) {
-                            let snapshot = script::snapshot(&self.measures, tick);
+                            let snapshot = script::snapshot(self, tick);
                             if let MeasureKind::Script(lua) = &mut self.measures[index].kind
                                 && let Err(error) = lua.command(value, &self.variables, snapshot)
                             {
@@ -1665,7 +1665,7 @@ impl Skin {
         let measure = &self.measures[index];
         if let MeasureKind::Script(lua) = &measure.kind {
             if !self.window.is_null() && (lua.needs_init() || due) {
-                let values = script::snapshot(&self.measures, tick);
+                let values = script::snapshot(self, tick);
                 let MeasureKind::Script(lua) = &mut self.measures[index].kind else {
                     unreachable!()
                 };
@@ -2284,7 +2284,7 @@ fn parse_measure(
             let expression = if formula.matches('#').count() >= 2 {
                 formula::Expression::Literal(0.0)
             } else {
-                formula::Expression::parse(formula, names)?
+                formula::Expression::calc(formula, names, options)?
             };
             match expression {
                 formula::Expression::Literal(value) if value.is_finite() => {

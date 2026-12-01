@@ -232,7 +232,7 @@ fn power_operation(target: &Path, args: &str) -> Option<*const u16> {
     None
 }
 
-fn expand_env(value: &str) -> Result<std::ffi::OsString, String> {
+pub(crate) fn expand_env(value: &str) -> Result<std::ffi::OsString, String> {
     if !value.contains('%') {
         return Ok(value.into());
     }
