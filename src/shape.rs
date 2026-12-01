@@ -113,6 +113,39 @@ pub struct RoundLine {
     pub color: [u8; 4],
 }
 
+pub(crate) fn draw_polyline(
+    dc: gdi::HDC,
+    points: &[gdip::PointF],
+    width: f32,
+    color: [u8; 4],
+    antialias: bool,
+) -> Result<(), String> {
+    if points.len() < 2 || width <= 0.0 || color[3] == 0 {
+        return Ok(());
+    }
+    crate::image::start_gdiplus()?;
+    unsafe {
+        let graphics = Graphics(output("GdipCreateFromHDC", |out| {
+            gdip::GdipCreateFromHDC(dc, out)
+        })?);
+        if antialias {
+            gdip::GdipSetSmoothingMode(graphics.0.as_ptr(), gdip::SmoothingModeAntiAlias);
+        }
+        let pen = Pen(output("GdipCreatePen1", |out| {
+            gdip::GdipCreatePen1(argb(color), width, gdip::UnitPixel, out)
+        })?);
+        check(
+            "GdipDrawLines",
+            gdip::GdipDrawLines(
+                graphics.0.as_ptr(),
+                pen.0.as_ptr(),
+                points.as_ptr(),
+                points.len() as i32,
+            ),
+        )
+    }
+}
+
 impl RoundLine {
     pub fn draw(&self, dc: gdi::HDC, bounds: &RECT, value: f32) -> Result<(), String> {
         let cx = (bounds.left as f32 + bounds.right as f32) * 0.5;

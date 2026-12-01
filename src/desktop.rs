@@ -2075,7 +2075,7 @@ pub(crate) fn draw_contents(dc: HDC, skin: &Skin) {
         if let Some(first) = children.next() {
             let clip = meter.geometry_bounds();
             let outline = match &meter.kind {
-                MeterKind::Shape { outline, .. } => *outline,
+                MeterKind::Shape { layers } if layers.len() == 1 => layers[0].outline,
                 _ => crate::shape::Outline::Rectangle(0.0),
             };
             if let Some(_clip) = crate::shape::Clip::for_outline(dc, &clip, outline) {
@@ -2101,6 +2101,14 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
         bottom: bounds.bottom.saturating_add(y),
     };
     match &meter.kind {
+        MeterKind::Line(graph) => {
+            fill(dc, &bounds, graph.background);
+            graph.draw(dc, &bounds);
+        }
+        MeterKind::Bitmap(bitmap) => {
+            fill(dc, &bounds, bitmap.background);
+            bitmap.draw(dc, &bounds);
+        }
         MeterKind::Histogram { graph, background } => {
             fill(dc, &bounds, *background);
             graph.draw(&bounds, |rect, color| fill(dc, &rect, color));
@@ -2114,19 +2122,17 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
             let _ = line.draw(dc, &bounds, *fraction as f32);
         }
         MeterKind::Box { color } => fill(dc, &bounds, *color),
-        MeterKind::Shape {
-            outline,
-            fill,
-            stroke,
-            ..
-        } => {
-            crate::shape::draw(
-                dc,
-                &bounds,
-                *outline,
-                fill,
-                stroke.as_ref().map(|(paint, width)| (paint, *width)),
-            );
+        MeterKind::Shape { layers } => {
+            for layer in layers {
+                let r = layer.bounds(meter.x.saturating_add(x), meter.y.saturating_add(y));
+                crate::shape::draw(
+                    dc,
+                    &r,
+                    layer.outline,
+                    &layer.fill,
+                    layer.stroke.as_ref().map(|(p, w)| (p, *w)),
+                );
+            }
         }
         MeterKind::Image {
             image,

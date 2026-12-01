@@ -1,3 +1,6 @@
+mod extra;
+mod player;
+mod wifi;
 use super::{Options, integer_option, option, parse_number};
 use std::{
     cell::RefCell,
@@ -26,11 +29,15 @@ pub(super) struct NativeMeasure {
 }
 
 enum Source {
+    Extra(extra::Measure),
+    Wifi(wifi::Wifi),
+    Player(player::NowPlaying),
     Cpu {
+        processor: usize,
         previous: Option<(u64, u64)>,
     },
     Memory {
-        physical: bool,
+        kind: MemoryKind,
         total: bool,
     },
     Disk {
@@ -48,21 +55,34 @@ enum Source {
     },
 }
 
+enum MemoryKind {
+    Physical,
+    Swap,
+    Combined,
+}
+
 impl NativeMeasure {
     pub fn parse(kind: &str, options: &Options) -> Result<Self, String> {
         let flag =
             |name: &str, default: i32| integer_option(options, name, default).map(|v| v != 0);
         let source = match kind {
-            "cpu" => {
-                if integer_option(options, "processor", 0)? != 0 {
-                    return Err("per-processor CPU measurements are unsupported".into());
-                }
-                Source::Cpu { previous: None }
-            }
-            "physicalmemory" | "swapmemory" => Source::Memory {
-                physical: kind == "physicalmemory",
+            "cpu" => Source::Cpu {
+                processor: integer_option(options, "processor", 0)?.max(0) as usize,
+                previous: None,
+            },
+            "memory" | "physicalmemory" | "swapmemory" => Source::Memory {
+                kind: match kind {
+                    "physicalmemory" => MemoryKind::Physical,
+                    "swapmemory" => MemoryKind::Swap,
+                    _ => MemoryKind::Combined,
+                },
                 total: flag("total", 0)?,
             },
+            "loop" | "process" | "uptime" | "sysinfo" => {
+                Source::Extra(extra::Measure::parse(kind, options)?)
+            }
+            "wifistatus" => Source::Wifi(wifi::Wifi::parse(options)?),
+            "nowplaying" => Source::Player(player::NowPlaying::parse(options)?),
             "freediskspace" => {
                 let drive = option(options, "drive", r"C:\");
                 if drive.trim().is_empty() {
@@ -124,14 +144,51 @@ impl NativeMeasure {
         })
     }
 
+    pub fn command(&mut self, command: &str) {
+        match &mut self.source {
+            Source::Extra(m) => m.command(command),
+            Source::Player(p) => p.command(command),
+            _ => {}
+        }
+    }
+
+    pub fn limits(&self) -> Option<(f64, f64)> {
+        if let Source::Extra(extra::Measure::Loop(state)) = &self.source {
+            return Some(state.bounds());
+        }
+        None
+    }
+
     pub fn is_recycle_bin(&self) -> bool {
         matches!(self.source, Source::Recycle { .. })
     }
 
     pub fn sample(&mut self) -> Option<f64> {
         let (value, max) = match &mut self.source {
-            Source::Cpu { previous } => {
-                let (idle, total) = cpu_times()?;
+            Source::Extra(extra) => {
+                let (v, t, max) = extra.sample();
+                self.text = t;
+                (v, max)
+            }
+            Source::Wifi(wifi) => {
+                let (v, t, max) = wifi.sample();
+                self.text = t;
+                (v, max)
+            }
+            Source::Player(player) => {
+                let (v, t, max) = player.sample();
+                self.text = t;
+                (v, max)
+            }
+            Source::Cpu {
+                processor,
+                previous,
+            } => {
+                let (idle, total) = if *processor == 0 {
+                    cpu_times()?
+                } else {
+                    extra::core_times(*processor)?
+                };
                 let usage = previous
                     .replace((idle, total))
                     .and_then(|(old_idle, old_total)| {
@@ -144,16 +201,19 @@ impl NativeMeasure {
                     .unwrap_or(self.value);
                 (usage, Some(100.0))
             }
-            Source::Memory { physical, total } => {
+            Source::Memory { kind, total } => {
                 let mut info: MEMORYSTATUSEX = unsafe { zeroed() };
                 info.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
                 if unsafe { GlobalMemoryStatusEx(&mut info) } == 0 {
                     return None;
                 }
-                let (capacity, available) = if *physical {
-                    (info.ullTotalPhys, info.ullAvailPhys)
-                } else {
-                    (info.ullTotalPageFile, info.ullAvailPageFile)
+                let (capacity, available) = match kind {
+                    MemoryKind::Physical => (info.ullTotalPhys, info.ullAvailPhys),
+                    MemoryKind::Swap => (info.ullTotalPageFile, info.ullAvailPageFile),
+                    MemoryKind::Combined => (
+                        info.ullTotalPageFile.saturating_add(info.ullTotalPhys),
+                        info.ullAvailPageFile.saturating_add(info.ullAvailPhys),
+                    ),
                 };
                 (
                     (if *total {

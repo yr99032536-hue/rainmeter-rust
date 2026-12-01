@@ -16,10 +16,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub(crate) mod actions;
+mod bitmap;
 mod clock;
 mod conditions;
 mod dynamic;
 mod formula;
+mod graph;
 mod histogram;
 mod ini;
 mod native;
@@ -277,19 +279,10 @@ impl Meter {
     }
 
     pub fn geometry_bounds(&self) -> RECT {
-        if let MeterKind::Shape {
-            rectangle: [x, y, width, height],
-            ..
-        } = self.kind
+        if let MeterKind::Shape { layers } = &self.kind
+            && let [layer] = layers.as_slice()
         {
-            let left = self.x.saturating_add(x);
-            let top = self.y.saturating_add(y);
-            return RECT {
-                left,
-                top,
-                right: left.saturating_add(width),
-                bottom: top.saturating_add(height),
-            };
+            return layer.bounds(self.x, self.y);
         }
         self.bounds()
     }
@@ -302,6 +295,10 @@ impl Meter {
         reload_image: bool,
     ) -> bool {
         match (&mut self.binding, &mut self.kind) {
+            (_, MeterKind::Line(graph)) => {
+                graph.update(measures, tick, self.width, self.height) && self.visible
+            }
+            (_, MeterKind::Bitmap(bitmap)) => bitmap.update(measures, tick) && self.visible,
             (_, MeterKind::Histogram { graph, .. }) => {
                 graph.update(measures, tick, self.width, self.height) && self.visible
             }
@@ -414,6 +411,8 @@ impl Meter {
 }
 
 pub enum MeterKind {
+    Line(graph::Line),
+    Bitmap(bitmap::Bitmap),
     Histogram {
         graph: histogram::Histogram,
         background: Color,
@@ -451,10 +450,7 @@ pub enum MeterKind {
         rotation: Option<Rotation>,
     },
     Shape {
-        rectangle: [i32; 4],
-        outline: crate::shape::Outline,
-        fill: Paint,
-        stroke: Option<(Paint, f32)>,
+        layers: Vec<ShapeLayer>,
     },
     Bar {
         fraction: f64,
@@ -760,7 +756,25 @@ impl Skin {
             .map(|(index, section)| (section.name.clone(), index))
             .collect();
         for section in measure_sections {
-            let options = expand_options(&section.options, variables);
+            let mut options = expand_options(&section.options, variables);
+            if option(&options, "measure", "").eq_ignore_ascii_case("nowplaying")
+                && let Some(parent) = option(&options, "playername", "")
+                    .strip_prefix('[')
+                    .and_then(|v| v.strip_suffix(']'))
+            {
+                let parent = options_by_section
+                    .get(parent.to_ascii_lowercase().as_str())
+                    .ok_or_else(|| format!("unknown NowPlaying parent [{parent}]"))?;
+                options.insert(
+                    "playername".into(),
+                    expand_variables(option(parent, "playername", ""), variables, 0),
+                );
+                for key in ["disableleadingzero", "playerpath"] {
+                    if let Some(v) = parent.get(key) {
+                        options.insert(key.into(), expand_variables(v, variables, 0));
+                    }
+                }
+            }
             if option(&options, "measure", "").eq_ignore_ascii_case("calc")
                 && option(&options, "formula", "").matches('#').count() >= 2
             {
@@ -952,6 +966,8 @@ impl Skin {
                 MeterKind::RoundLine { line, fraction, .. } => {
                     format!("fraction={fraction:.8} color={:?}", line.color)
                 }
+                MeterKind::Line(graph) => graph.snapshot(),
+                MeterKind::Bitmap(bitmap) => bitmap.snapshot(),
                 MeterKind::Histogram { graph, .. } => graph.snapshot(),
                 MeterKind::Text { text, .. } => text.replace(['\r', '\n', '\t'], " "),
                 MeterKind::Image { tint, .. } => format!("alpha={}", tint[3]),
@@ -1582,6 +1598,7 @@ impl Skin {
                                     ));
                                 }
                             }
+                            MeasureKind::Native(native) => native.command(value),
                             MeasureKind::WebParser(web) if value.eq_ignore_ascii_case("Update") => {
                                 web.force_update();
                                 web.start(tick, self.window);
@@ -2521,7 +2538,15 @@ fn parse_measure(
         }
         kind => MeasureKind::Native(Box::new(native::NativeMeasure::parse(kind, options)?)),
     };
-    let min = parse_number(option(options, "minvalue", "0"))?;
+    let defaults = match &kind {
+        MeasureKind::Native(m) => m.limits(),
+        _ => None,
+    };
+    let min = if let Some((lo, _)) = defaults {
+        lo
+    } else {
+        parse_number(option(options, "minvalue", "0"))?
+    };
     let max = options
         .get("maxvalue")
         .filter(|value| !value.is_empty())
@@ -2533,7 +2558,7 @@ fn parse_measure(
         on_update: option(options, "onupdateaction", "").into(),
         kind,
         min,
-        max: max.unwrap_or(1.0),
+        max: max.unwrap_or(defaults.map_or(1.0, |(_, hi)| hi)),
         max_explicit: max.is_some(),
         invert: option(options, "invertmeasure", "0") == "1",
         disabled: option(options, "disabled", "0") == "1",
@@ -2769,6 +2794,18 @@ fn parse_meter(
             };
             (width, height, kind, binding)
         }
+        "line" => (
+            integer_option(options, "w", 0)?,
+            integer_option(options, "h", 0)?,
+            MeterKind::Line(graph::Line::parse(options, names)?),
+            Binding::Static,
+        ),
+        "bitmap" => {
+            let bitmap =
+                bitmap::Bitmap::parse(options, names, skin.parent().unwrap_or(Path::new(".")))?;
+            let (width, height) = bitmap.size();
+            (width, height, MeterKind::Bitmap(bitmap), Binding::Static)
+        }
         "histogram" => (
             integer_option(options, "w", 0)?,
             integer_option(options, "h", 0)?,
@@ -2847,24 +2884,27 @@ fn parse_meter(
             )
         }
         "shape" => {
-            let (rectangle, outline, fill, stroke) = read_shape(options)?;
-            let stroke_padding = stroke
-                .as_ref()
-                .map_or(0, |(_, width)| (width / 2.0).ceil() as i32);
-            let right = rectangle[0]
-                .saturating_add(rectangle[2])
-                .saturating_add(stroke_padding);
-            let bottom = rectangle[1]
-                .saturating_add(rectangle[3])
-                .saturating_add(stroke_padding);
-            let width = integer_option(options, "w", right.max(0))?;
-            let height = integer_option(options, "h", bottom.max(0))?;
-            let kind = MeterKind::Shape {
-                rectangle,
-                outline,
-                fill,
-                stroke,
-            };
+            let mut layers = vec![read_shape(options, option(options, "shape", ""))?];
+            for i in 2.. {
+                let Some(raw) = options.get(&format!("shape{i}")) else {
+                    break;
+                };
+                layers.push(read_shape(options, raw)?);
+            }
+            let mut right = 0;
+            let mut bottom = 0;
+            for layer in &layers {
+                let bounds = layer.bounds(0, 0);
+                let pad = layer
+                    .stroke
+                    .as_ref()
+                    .map_or(0, |(_, w)| (w / 2.0).ceil() as i32);
+                right = right.max(bounds.right.saturating_add(pad));
+                bottom = bottom.max(bounds.bottom.saturating_add(pad));
+            }
+            let width = integer_option(options, "w", right)?;
+            let height = integer_option(options, "h", bottom)?;
+            let kind = MeterKind::Shape { layers };
             (width, height, kind, Binding::Static)
         }
         "image" if !options.contains_key("imagename") && !options.contains_key("measurename") => {
@@ -3174,10 +3214,27 @@ fn compile_pieces(
     Ok(pieces)
 }
 
-type ShapeOptions = ([i32; 4], crate::shape::Outline, Paint, Option<(Paint, f32)>);
-
-fn read_shape(options: &Options) -> Result<ShapeOptions, String> {
-    let mut parts = option(options, "shape", "").split('|').map(str::trim);
+pub struct ShapeLayer {
+    pub rectangle: [i32; 4],
+    pub outline: crate::shape::Outline,
+    pub fill: Paint,
+    pub stroke: Option<(Paint, f32)>,
+}
+impl ShapeLayer {
+    pub fn bounds(&self, x: i32, y: i32) -> RECT {
+        let [l, t, w, h] = self.rectangle;
+        let left = x.saturating_add(l);
+        let top = y.saturating_add(t);
+        RECT {
+            left,
+            top,
+            right: left.saturating_add(w),
+            bottom: top.saturating_add(h),
+        }
+    }
+}
+fn read_shape(options: &Options, raw: &str) -> Result<ShapeLayer, String> {
+    let mut parts = raw.split('|').map(str::trim);
     let rectangle = parts.next().unwrap_or_default();
     let Some((kind, coordinates)) = rectangle.split_once(char::is_whitespace) else {
         return Err("expected Shape=Rectangle X,Y,W,H".into());
@@ -3229,12 +3286,12 @@ fn read_shape(options: &Options) -> Result<ShapeOptions, String> {
             return Err(format!("unsupported rectangle modifier {part:?}"));
         }
     }
-    Ok((
+    Ok(ShapeLayer {
         rectangle,
         outline,
         fill,
-        (stroke_width > 0.0).then_some((stroke, stroke_width)),
-    ))
+        stroke: (stroke_width > 0.0).then_some((stroke, stroke_width)),
+    })
 }
 
 fn read_gradient(options: &Options, name: &str) -> Result<Paint, String> {
@@ -3751,8 +3808,22 @@ SolidColor=255,255,255
     }
 
     #[test]
-    fn rejects_an_unimplemented_rainmeter_measure() {
+    fn measures_and_renders_secondary_shapes_and_line_history() {
+        let mut skin=Skin::from_ini("[Rainmeter]\nUpdate=100\n[Counter]\nMeasure=Calc\nFormula=Counter\n[M]\nMeter=Shape\nShape=Rectangle 0,0,16,12 | StrokeWidth 0\nShape2=Rectangle 0,0,104,64 | StrokeWidth 0\n[Graph]\nMeter=Line\nMeasureName=Counter\nW=5\nH=5").unwrap();
+        assert_eq!((skin.width, skin.height), (104, 64));
+        let sys = unsafe { std::mem::zeroed() };
+        for tick in 1..=9 {
+            skin.update(tick, &sys);
+        }
+        let MeterKind::Line(graph) = &skin.meters[1].kind else {
+            panic!("missing line")
+        };
+        assert!(graph.snapshot().contains("samples=5"));
+    }
+
+    #[test]
+    fn rejects_missing_wifi_info_type() {
         let error = Skin::from_ini("[M]\nMeasure=WiFiStatus").err().unwrap();
-        assert!(error.contains("unsupported Measure=wifistatus"));
+        assert!(error.contains("WifiInfoType"));
     }
 }
