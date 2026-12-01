@@ -737,7 +737,30 @@ impl Package {
                             format!("Cannot replace directory {}", installed.display()).into()
                         );
                     }
-                    moves.relocate(&installed, &stage.dir.join("undo").join(index.to_string()))?;
+                    let undo = if e.area == Area::Settings
+                        && e.path.starts_with("Plugins")
+                        && OpenOptions::new().write(true).open(&installed).is_err()
+                    {
+                        // A mapped image can be renamed but cannot be deleted until its last user exits.
+                        // Keep it as a recoverable plugin backup instead of stranding installer staging.
+                        let mut revision = 0u64;
+                        loop {
+                            let suffix = if revision == 0 {
+                                "@Backup".to_owned()
+                            } else {
+                                format!("@Backup/{revision}")
+                            };
+                            let path =
+                                check_target(&stage.root, &Path::new(&suffix).join(&e.path))?;
+                            if !path.exists() {
+                                break path;
+                            }
+                            revision += 1;
+                        }
+                    } else {
+                        stage.dir.join("undo").join(index.to_string())
+                    };
+                    moves.relocate(&installed, &undo)?;
                 }
                 moves.relocate(&stage.payload(&e.path), &installed)?;
             }
