@@ -1,7 +1,11 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Write;
 use std::mem::size_of;
+use std::path::{Component, Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use fancy_regex::Regex;
@@ -12,25 +16,70 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_sys::core::w;
 
 pub const WEB_READY: u32 = WM_APP + 31;
-const MAX_RESPONSE: usize = 1024 * 1024;
-
-pub struct WebMeasure {
-    source: Source,
-    index: usize,
-    value: String,
+#[derive(Default)]
+struct RequestSettings {
+    headers: String,
+    codepage: u32,
+    download: Option<Download>,
+    error_string: String,
+    on_connect_error: String,
+    on_regexp_error: String,
+    on_download_error: String,
 }
 
-enum Source {
-    Request {
-        url: String,
-        pattern: Arc<Regex>,
-        finish_action: String,
-        update_rate: u64,
-        next_update: u64,
-        reply: Option<Receiver<Result<Vec<String>, String>>>,
-        captures: Vec<String>,
-    },
-    Reference(String),
+struct Download {
+    folder: PathBuf,
+    file: String,
+}
+
+struct Staged {
+    temp: PathBuf,
+    target: PathBuf,
+    cache: bool,
+}
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temp);
+    }
+}
+
+struct Reading {
+    captures: Vec<String>,
+    value: String,
+    download: Option<Staged>,
+}
+enum Failure {
+    Connect(String),
+    Pattern(String),
+    Download(String),
+}
+
+pub struct WebMeasure {
+    url: String,
+    parent: Option<String>,
+    index: usize,
+    child_index: usize,
+    update_rate: u64,
+    next_update: u64,
+    version: u64,
+    parent_version: u64,
+    base_url: String,
+    pattern: Option<Arc<Regex>>,
+    settings: Arc<RequestSettings>,
+    finish_action: String,
+    reply: Option<Receiver<Result<Reading, Failure>>>,
+    captures: Vec<String>,
+    value: String,
+    ready: bool,
+    cache: Option<PathBuf>,
+}
+
+impl Drop for WebMeasure {
+    fn drop(&mut self) {
+        if let Some(path) = self.cache.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl WebMeasure {
@@ -41,136 +90,386 @@ impl WebMeasure {
         update_rate: u64,
         finish_action: &str,
     ) -> Result<Self, String> {
-        let source = if let Some(parent) = url
+        let url = url.trim();
+        let parent = url
             .strip_prefix('[')
-            .and_then(|name| name.strip_suffix(']'))
-        {
-            Source::Reference(parent.to_ascii_lowercase())
-        } else {
-            let url = url.trim();
-            if !is_http_url(url) {
-                return Err("WebParser requires an HTTP(S) URL or a parent measure".into());
-            }
-            Source::Request {
-                url: url.to_owned(),
-                pattern: Arc::new(
-                    Regex::new(pattern).map_err(|error| format!("WebParser RegExp: {error}"))?,
-                ),
-                finish_action: finish_action.to_owned(),
-                update_rate: update_rate.max(1),
-                next_update: 0,
-                reply: None,
-                captures: Vec::new(),
-            }
-        };
+            .and_then(|s| s.strip_suffix(']'))
+            .map(str::to_ascii_lowercase);
+        if parent.is_none() && !is_http_url(url) {
+            return Err("WebParser requires an HTTP(S) URL or a parent measure".into());
+        }
+        let pattern = (!pattern.is_empty())
+            .then(|| Regex::new(pattern).map(Arc::new))
+            .transpose()
+            .map_err(|e| format!("WebParser RegExp: {e}"))?;
         Ok(Self {
-            source,
+            url: url.into(),
+            parent,
             index,
+            child_index: 0,
+            update_rate: update_rate.max(1),
+            next_update: 0,
+            version: 0,
+            parent_version: 0,
+            base_url: url.into(),
+            pattern,
+            settings: Arc::default(),
+            finish_action: finish_action.into(),
+            reply: None,
+            captures: Vec::new(),
             value: String::new(),
+            ready: false,
+            cache: None,
         })
     }
 
-    pub fn start(&mut self, update: u64, window: HWND) {
-        let Source::Request {
-            url,
-            pattern,
-            reply,
-            next_update,
-            update_rate,
-            ..
-        } = &mut self.source
-        else {
-            return;
+    pub fn configure(
+        mut self,
+        options: &HashMap<String, String>,
+        folder: &Path,
+    ) -> Result<Self, String> {
+        let value = |k: &str| options.get(k).cloned().unwrap_or_default();
+        let number = |k: &str| {
+            options
+                .get(k)
+                .map(|s| crate::skin::parse_number(s))
+                .transpose()
+                .map(|n| n.unwrap_or(0.).max(0.) as u32)
         };
-        if update < *next_update || reply.is_some() || window.is_null() {
+        let mut headers = String::new();
+        for index in 1.. {
+            let key = if index == 1 {
+                "header".to_owned()
+            } else {
+                format!("header{index}")
+            };
+            let Some(header) = options.get(&key).filter(|v| !v.is_empty()) else {
+                break;
+            };
+            headers.push_str(header);
+            headers.push_str("\r\n");
+        }
+        self.child_index = number("stringindex2")? as usize;
+        let download = (number("download")? != 0).then(|| Download {
+            folder: folder.join("DownloadFile"),
+            file: value("downloadfile"),
+        });
+        self.settings = Arc::new(RequestSettings {
+            headers,
+            download,
+            codepage: number("codepage")?,
+            error_string: value("errorstring"),
+            on_connect_error: value("onconnecterroraction"),
+            on_regexp_error: value("onregexperroraction"),
+            on_download_error: value("ondownloaderroraction"),
+        });
+        Ok(self)
+    }
+
+    pub fn start(&mut self, update: u64, window: HWND) {
+        if self.parent.is_some()
+            || update < self.next_update
+            || self.reply.is_some()
+            || window.is_null()
+        {
             return;
         }
+        self.next_update = update.saturating_add(self.update_rate);
+        let url = self.url.clone();
+        let pattern = self.pattern.clone();
+        let index = self.index;
+        let settings = self.settings.clone();
+        self.spawn(window, move || {
+            if pattern.is_none() && settings.download.is_some() {
+                return process_input(&url, &url, None, 0, &settings);
+            }
+            let mut bytes = Vec::new();
+            request(&url, &settings.headers, &mut bytes, Some(1024 * 1024))
+                .map_err(Failure::Connect)?;
+            let body = decode_response(&bytes, settings.codepage).map_err(Failure::Pattern)?;
+            process_input(&url, &body, pattern.as_deref(), index, &settings)
+        });
+    }
 
-        *next_update = update.saturating_add(*update_rate);
+    fn spawn(
+        &mut self,
+        window: HWND,
+        work: impl FnOnce() -> Result<Reading, Failure> + Send + 'static,
+    ) {
         let (tx, rx) = mpsc::channel();
-        let (url, pattern, window) = (url.clone(), pattern.clone(), window as isize);
-        let thread = std::thread::Builder::new()
+        let window = window as isize;
+        match std::thread::Builder::new()
             .name("rainmeter-web-parser".into())
             .spawn(move || {
-                let result = request(&url).and_then(|body| {
-                    let captures = pattern
-                        .captures(&body)
-                        .map_err(|error| error.to_string())?
-                        .ok_or("WebParser found no match")?;
-                    Ok(captures
-                        .iter()
-                        .map(|capture| capture.map_or("", |value| value.as_str()).to_owned())
-                        .collect())
-                });
-                if tx.send(result).is_ok() {
-                    // SAFETY: The window value is only used to enqueue a wakeup with no borrowed data.
+                if tx.send(work()).is_ok() {
                     unsafe { PostMessageW(window as HWND, WEB_READY, 0, 0) };
                 }
-            });
-        if thread.is_ok() {
-            *reply = Some(rx);
+            }) {
+            Ok(_) => self.reply = Some(rx),
+            Err(err) => eprintln!("WebParser worker: {err}"),
         }
     }
 
     pub fn poll(&mut self) -> Option<String> {
-        let Source::Request {
-            finish_action,
-            reply,
-            captures,
-            ..
-        } = &mut self.source
-        else {
-            return None;
-        };
-        let result = match reply.as_ref()?.try_recv() {
+        let result = match self.reply.as_ref()?.try_recv() {
+            Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            result => result,
+            Err(TryRecvError::Disconnected) => Err(Failure::Connect("worker stopped".into())),
         };
-        *reply = None;
-        *captures = match result {
-            Ok(Ok(captures)) => captures,
-            Ok(Err(error)) => {
-                eprintln!("WebParser: {error}");
-                return None;
+        self.reply = None;
+        Some(self.apply(result))
+    }
+
+    fn apply(&mut self, result: Result<Reading, Failure>) -> String {
+        let result = result.and_then(|mut r| {
+            if let Some(staged) = r.download.take() {
+                std::fs::rename(&staged.temp, &staged.target)
+                    .map_err(|e| Failure::Download(e.to_string()))?;
+                if let Some(old) = self.cache.take() {
+                    let _ = std::fs::remove_file(old);
+                }
+                r.value = staged.target.to_string_lossy().into_owned();
+                if staged.cache {
+                    self.cache = Some(staged.target.clone());
+                }
             }
-            Err(TryRecvError::Disconnected) => return None,
-            Err(TryRecvError::Empty) => unreachable!(),
-        };
-        self.value = captures.get(self.index).cloned().unwrap_or_default();
-        Some(finish_action.clone())
+            Ok(r)
+        });
+        match result {
+            Ok(reading) => {
+                self.version = self.version.wrapping_add(1);
+                self.captures = reading.captures;
+                self.value = reading.value;
+                self.ready = true;
+                self.finish_action.clone()
+            }
+            Err(error) => {
+                let (action, message) = match error {
+                    Failure::Connect(e) => {
+                        eprintln!("WebParser: {e}");
+                        return self.settings.on_connect_error.clone();
+                    }
+                    Failure::Pattern(e) => {
+                        self.value.clone_from(&self.settings.error_string);
+                        (&self.settings.on_regexp_error, e)
+                    }
+                    Failure::Download(e) => {
+                        self.value.clear();
+                        if let Some(cache) = self.cache.take() {
+                            let _ = std::fs::remove_file(cache);
+                        }
+                        (&self.settings.on_download_error, e)
+                    }
+                };
+                eprintln!("WebParser: {message}");
+                self.captures.clear();
+                self.ready = !self.value.is_empty();
+                self.version = self.version.wrapping_add(1);
+                action.clone()
+            }
+        }
     }
-
     pub fn reference(&self) -> Option<(&str, usize)> {
-        match &self.source {
-            Source::Request { .. } => None,
-            Source::Reference(name) => Some((name, self.index)),
-        }
+        self.parent.as_deref().map(|name| (name, self.index))
     }
-
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    pub fn parent_version(&self) -> u64 {
+        self.parent_version
+    }
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
     pub fn capture(&self, index: usize) -> &str {
-        match &self.source {
-            Source::Request { captures, .. } => captures.get(index).map_or("", String::as_str),
-            Source::Reference(_) => "",
+        self.captures.get(index).map_or("", String::as_str)
+    }
+    pub fn has_capture(&self, index: Option<usize>) -> bool {
+        index.map_or(self.ready, |i| self.captures.get(i).is_some())
+    }
+    pub fn set_reference(
+        &mut self,
+        base: String,
+        value: String,
+        version: u64,
+        window: HWND,
+    ) -> Option<String> {
+        self.base_url = base.clone();
+        self.parent_version = version;
+        let pattern = self.pattern.clone();
+        let index = self.child_index;
+        let settings = self.settings.clone();
+        let process = move || process_input(&base, &value, pattern.as_deref(), index, &settings);
+        if self.settings.download.is_some() && !window.is_null() {
+            self.spawn(window, process);
+            None
+        } else if self.settings.download.is_none() {
+            Some(self.apply(process()))
+        } else {
+            None
         }
     }
-
-    pub fn has_capture(&self, index: Option<usize>) -> bool {
-        matches!(&self.source, Source::Request {captures,..} if captures.get(index.unwrap_or(self.index)).is_some())
-    }
-
-    pub fn set_reference_value(&mut self, value: String) {
-        self.value = value;
-    }
-
     pub fn value(&self) -> &str {
         &self.value
     }
-
     pub fn force_update(&mut self) {
-        if let Source::Request { next_update, .. } = &mut self.source {
-            *next_update = 0;
-        }
+        self.next_update = 0;
+        self.parent_version = 0;
     }
+}
+
+fn process_input(
+    base: &str,
+    input: &str,
+    pattern: Option<&Regex>,
+    index: usize,
+    settings: &RequestSettings,
+) -> Result<Reading, Failure> {
+    let captures = if let Some(pattern) = pattern {
+        let c = pattern
+            .captures(input)
+            .map_err(|e| Failure::Pattern(e.to_string()))?
+            .ok_or_else(|| Failure::Pattern("WebParser found no match".into()))?;
+        c.iter()
+            .map(|item| item.map_or("", |s| s.as_str()).to_owned())
+            .collect::<Vec<_>>()
+    } else {
+        vec![input.to_owned()]
+    };
+    let value = captures
+        .get(index)
+        .cloned()
+        .ok_or_else(|| Failure::Pattern(format!("capture {index} is absent")))?;
+    let download = settings
+        .download
+        .as_ref()
+        .map(|d| stage_download(d, base, &value))
+        .transpose()
+        .map_err(Failure::Download)?;
+    Ok(Reading {
+        value,
+        captures,
+        download,
+    })
+}
+
+fn decode_response(bytes: &[u8], codepage: u32) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    if matches!(codepage, 1200 | 1201) {
+        let units: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|b| {
+                if codepage == 1200 {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                }
+            })
+            .collect();
+        return Ok(String::from_utf16_lossy(
+            units.strip_prefix(&[0xfeff]).unwrap_or(&units),
+        ));
+    }
+    if matches!(codepage, 0 | 65001) {
+        return Ok(String::from_utf8_lossy(
+            bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
+        )
+        .into_owned());
+    }
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    let len = i32::try_from(bytes.len()).map_err(|_| "response too large")?;
+    let size = unsafe { MultiByteToWideChar(codepage, 0, bytes.as_ptr(), len, null_mut(), 0) };
+    if size <= 0 {
+        return Err(last_error());
+    }
+    let mut wide = vec![0; size as usize];
+    if unsafe { MultiByteToWideChar(codepage, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), size) }
+        == 0
+    {
+        return Err(last_error());
+    }
+    Ok(String::from_utf16_lossy(&wide))
+}
+
+fn resolve_url(base: &str, value: &str) -> Result<String, String> {
+    if is_http_url(value) {
+        return Ok(value.into());
+    }
+    let (protocol, rest) = base.split_once("://").ok_or("download has no base URL")?;
+    if value.is_empty() || value.contains(':') {
+        return Err("invalid HTTP(S) download URL".into());
+    }
+    if value.starts_with("//") {
+        return Ok(format!("{protocol}:{value}"));
+    }
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if value.starts_with('/') {
+        Ok(format!("{protocol}://{host}{value}"))
+    } else {
+        let dir = path.rsplit_once('/').map_or("", |(p, _)| p);
+        Ok(format!(
+            "{protocol}://{host}/{}{value}",
+            if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            }
+        ))
+    }
+}
+
+fn stage_download(d: &Download, base: &str, value: &str) -> Result<Staged, String> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let url = resolve_url(base, value)?;
+    let basename = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .unwrap_or("index")
+        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let cache = d.file.is_empty();
+    let target = if cache {
+        std::env::temp_dir()
+            .join("Rainmeter-Cache")
+            .join(format!("{}-{id}-{basename}", std::process::id()))
+    } else {
+        let relative = Path::new(&d.file);
+        if relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err("invalid DownloadFile path".into());
+        }
+        let path = d.folder.join(relative);
+        if d.file.ends_with(['\\', '/']) {
+            path.join(&basename)
+        } else {
+            path
+        }
+    };
+    let dir = target.parent().ok_or("no download directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let temp = dir.join(format!(".rainmeter-{}-{id}.part", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| e.to_string())?;
+    let staged = Staged {
+        temp,
+        target,
+        cache,
+    };
+    let downloaded = request(&url, "", &mut file, None);
+    drop(file);
+    downloaded?;
+    Ok(staged)
 }
 
 pub fn is_http_url(url: &str) -> bool {
@@ -243,7 +542,12 @@ fn last_error() -> String {
     std::io::Error::last_os_error().to_string()
 }
 
-fn request(url: &str) -> Result<String, String> {
+fn request(
+    url: &str,
+    headers: &str,
+    output: &mut impl Write,
+    max_bytes: Option<usize>,
+) -> Result<(), String> {
     let url: Vec<_> = url.encode_utf16().chain(Some(0)).collect();
     // SAFETY: WinHTTP accepts zero-initialized component pointers and returns borrowed pointers
     // into the URL for fields with nonzero sizes. The URL stays live through component copying.
@@ -314,7 +618,21 @@ fn request(url: &str) -> Result<String, String> {
             null(),
             flags,
         ))?;
-        if WinHttpSendRequest(request.handle(), null(), 0, null(), 0, 0, 0) == 0
+        let headers: Vec<u16> = headers.encode_utf16().collect();
+        let header_ptr = if headers.is_empty() {
+            null()
+        } else {
+            headers.as_ptr()
+        };
+        if WinHttpSendRequest(
+            request.handle(),
+            header_ptr,
+            headers.len() as u32,
+            null(),
+            0,
+            0,
+            0,
+        ) == 0
             || WinHttpReceiveResponse(request.handle(), null_mut()) == 0
         {
             return Err(last_error());
@@ -335,7 +653,8 @@ fn request(url: &str) -> Result<String, String> {
         if !(200..300).contains(&status) {
             return Err(format!("HTTP status {status}"));
         }
-        let mut response = Vec::new();
+
+        let mut total = 0usize;
         let mut buffer = [0u8; 4096];
         loop {
             let mut read = 0;
@@ -351,12 +670,15 @@ fn request(url: &str) -> Result<String, String> {
             if read == 0 {
                 break;
             }
-            if response.len() + read as usize > MAX_RESPONSE {
-                return Err("WebParser response is larger than 1 MiB".into());
+            total = total.saturating_add(read as usize);
+            if max_bytes.is_some_and(|max| total > max) {
+                return Err("WebParser text exceeds 1 MiB".into());
             }
-            response.extend_from_slice(&buffer[..read as usize]);
+            output
+                .write_all(&buffer[..read as usize])
+                .map_err(|e| e.to_string())?;
         }
-        Ok(String::from_utf8_lossy(&response).into_owned())
+        Ok(())
     }
 }
 
@@ -441,7 +763,12 @@ mod tests {
         server.join().unwrap();
         assert_eq!(source.poll().as_deref(), Some("[!Update]"));
         assert_eq!(source.capture(1), "1");
-        reference.set_reference_value(source.capture(2).to_owned());
+        reference.set_reference(
+            source.base_url().into(),
+            source.capture(2).to_owned(),
+            source.version(),
+            window,
+        );
         assert_eq!(reference.value(), "https://example.com/test");
         assert!(is_http_url(reference.value()));
         assert!(!is_http_url("shell:RecycleBinFolder"));

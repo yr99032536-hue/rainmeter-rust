@@ -1916,13 +1916,15 @@ impl Skin {
         } else {
             None
         };
-        let measure = &mut self.measures[index];
-        if let MeasureKind::WebParser(web) = &mut measure.kind
+        if let MeasureKind::WebParser(web) = &mut self.measures[index].kind
             && let Some(action) = web.poll()
-            && !action.is_empty()
         {
-            deferred.push(action);
+            self.read_web_references(deferred);
+            if !action.is_empty() {
+                deferred.push(action);
+            }
         }
+        let measure = &mut self.measures[index];
         if due {
             match &mut measure.kind {
                 MeasureKind::Time {
@@ -1968,7 +1970,7 @@ impl Skin {
             }
         }
         self.rebuild_script_meters(tick, &mut changes);
-        self.read_web_references();
+        self.read_web_references(&mut commands);
         self.conditions.update(&self.measures, tick, &mut commands);
         for measure in &mut self.measures {
             if let Some(action) = measure.condition_action(tick) {
@@ -1997,7 +1999,7 @@ impl Skin {
         changes
     }
 
-    fn read_web_references(&mut self) {
+    fn read_web_references(&mut self, commands: &mut Vec<String>) {
         for child in 0..self.measures.len() {
             let MeasureKind::WebParser(web) = &self.measures[child].kind else {
                 continue;
@@ -2005,23 +2007,25 @@ impl Skin {
             let Some((parent, index)) = web.reference() else {
                 continue;
             };
-            let result = self
-                .measures
-                .iter()
-                .find_map(|measure| {
-                    if measure.name == parent
-                        && let MeasureKind::WebParser(web) = &measure.kind
-                    {
-                        return Some(web.capture(index));
-                    }
-                    None
+            let Some((base, value, version)) = self.measures.iter().find_map(|m| {
+                let MeasureKind::WebParser(p) = &m.kind else {
+                    return None;
+                };
+                (m.name == parent && p.version() != web.parent_version()).then(|| {
+                    (
+                        p.base_url().to_owned(),
+                        p.capture(index).to_owned(),
+                        p.version(),
+                    )
                 })
-                .unwrap_or_default();
-            if web.value() != result {
-                let value = result.to_owned();
-                if let MeasureKind::WebParser(web) = &mut self.measures[child].kind {
-                    web.set_reference_value(value);
-                }
+            }) else {
+                continue;
+            };
+            if let MeasureKind::WebParser(web) = &mut self.measures[child].kind
+                && let Some(action) = web.set_reference(base, value, version, self.window)
+                && !action.is_empty()
+            {
+                commands.push(action);
             }
         }
     }
@@ -2548,13 +2552,16 @@ fn parse_measure(
                 * u64::from(divider.max(1) as u32);
             let index = usize::try_from(integer_option(options, "stringindex", 0)?)
                 .map_err(|_| "WebParser StringIndex must be nonnegative")?;
-            MeasureKind::WebParser(Box::new(WebMeasure::parse(
-                option(options, "url", ""),
-                option(options, "regexp", ""),
-                index,
-                rate,
-                option(options, "finishaction", ""),
-            )?))
+            MeasureKind::WebParser(Box::new(
+                WebMeasure::parse(
+                    option(options, "url", ""),
+                    option(options, "regexp", ""),
+                    index,
+                    rate,
+                    option(options, "finishaction", ""),
+                )?
+                .configure(options, folder)?,
+            ))
         }
         kind => MeasureKind::Native(Box::new(native::NativeMeasure::parse(kind, options)?)),
     };
