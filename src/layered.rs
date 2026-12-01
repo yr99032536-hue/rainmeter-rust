@@ -362,6 +362,32 @@ mod tests {
     }
 
     #[test]
+    fn sprite_strip_renders_the_current_measured_frame() {
+        let path = std::env::temp_dir().join(format!("rr-bitmap-{}.bmp", std::process::id()));
+        crate::image::test_pixel_bitmap(&path);
+        let mut bmp = std::fs::read(&path).unwrap();
+        bmp[2] = 62;
+        bmp[18] = 2;
+        bmp[34] = 8;
+        bmp.truncate(54);
+        bmp.extend_from_slice(&[0, 0, 255, 255, 0, 0, 0, 0]);
+        std::fs::write(&path, bmp).unwrap();
+        let mut skin=Skin::from_ini(&format!("[Value]\nMeasure=Calc\nFormula=Counter % 2\nMaxValue=1\n[Sprite]\nMeter=Bitmap\nMeasureName=Value\nBitmapFrames=2\nBitmapImage={}",path.display())).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut surface = AlphaSurface::new(1, 1).unwrap();
+        let time = unsafe { std::mem::zeroed() };
+        for (tick, want) in [
+            (1, [255, 0, 0, 255]),
+            (2, [0, 0, 255, 255]),
+            (3, [255, 0, 0, 255]),
+        ] {
+            skin.update(tick, &time);
+            surface.render_skin(&skin);
+            assert_eq!(surface.black.pixels()[0], want);
+        }
+    }
+
+    #[test]
     fn filled_path_uses_local_coordinates_and_applies_generic_shape_transform() {
         let skin=Skin::from_ini("[Layer]\nMeter=Shape\nShape=Path Boundary | Fill Color 255,0,0 | StrokeWidth 0 | Offset 10,4\nBoundary=0,0 | LineTo 12,0 | LineTo 12,12 | LineTo 0,12 | ClosePath 1").unwrap();
         assert_eq!((skin.width, skin.height), (22, 16));

@@ -20,10 +20,7 @@ pub(super) enum Measure {
         add_days: bool,
     },
     Process(String),
-    Screen {
-        kind: String,
-        monitor: i32,
-    },
+    SystemInfo(super::sysinfo::Query),
 }
 
 pub(super) struct Loop {
@@ -100,25 +97,7 @@ impl Measure {
                 }
             }
             "process" => Self::Process(option(o, "processname", "").to_lowercase()),
-            "sysinfo" => {
-                let kind = option(o, "sysinfotype", "").to_ascii_uppercase();
-                if !matches!(
-                    kind.as_str(),
-                    "SCREEN_WIDTH"
-                        | "SCREEN_HEIGHT"
-                        | "WORK_AREA_WIDTH"
-                        | "WORK_AREA_HEIGHT"
-                        | "VIRTUAL_SCREEN_WIDTH"
-                        | "VIRTUAL_SCREEN_HEIGHT"
-                        | "NUM_MONITORS"
-                ) {
-                    return Err(format!("unsupported SysInfoType={kind}"));
-                }
-                Self::Screen {
-                    kind,
-                    monitor: integer_option(o, "sysinfodata", -1)?,
-                }
-            }
+            "sysinfo" => Self::SystemInfo(super::sysinfo::Query::parse(o)?),
             _ => return Err(format!("unsupported Measure={kind}")),
         })
     }
@@ -147,7 +126,10 @@ impl Measure {
                 (t as f64, Some(format_uptime(format, parts)), None)
             }
             Self::Process(name) => (if process_exists(name) { 1.0 } else { -1.0 }, None, None),
-            Self::Screen { kind, monitor } => (screen_dimension(kind, *monitor) as f64, None, None),
+            Self::SystemInfo(query) => {
+                let (value, text) = query.sample();
+                (value, text, None)
+            }
         }
     }
 }
@@ -234,8 +216,10 @@ fn process_exists(name: &str) -> bool {
     })
 }
 
-fn screen_dimension(kind: &str, index: i32) -> i32 {
+pub(super) fn screen_dimension(kind: &str, index: i32) -> i32 {
     let metric = match kind {
+        "VIRTUAL_SCREEN_TOP" => SM_YVIRTUALSCREEN,
+        "VIRTUAL_SCREEN_LEFT" => SM_XVIRTUALSCREEN,
         "VIRTUAL_SCREEN_WIDTH" => SM_CXVIRTUALSCREEN,
         "VIRTUAL_SCREEN_HEIGHT" => SM_CYVIRTUALSCREEN,
         "NUM_MONITORS" => SM_CMONITORS,
@@ -244,12 +228,17 @@ fn screen_dimension(kind: &str, index: i32) -> i32 {
         "WORK_AREA_WIDTH" => SM_CXFULLSCREEN,
         _ => SM_CYFULLSCREEN,
     };
-    if kind.starts_with("VIRTUAL") || kind == "NUM_MONITORS" || index == -1 {
-        return unsafe { GetSystemMetrics(metric) };
-    }
-    if index <= 0 || index > unsafe { GetSystemMetrics(SM_CMONITORS) } {
+    let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+    if kind != "NUM_MONITORS" && (index < -1 || index == 0 || index > count) {
         return 0;
     }
+    if kind == "NUM_MONITORS"
+        || matches!(kind, "VIRTUAL_SCREEN_WIDTH" | "VIRTUAL_SCREEN_HEIGHT")
+        || (index == -1 && !matches!(kind, "WORK_AREA_LEFT" | "WORK_AREA_TOP"))
+    {
+        return unsafe { GetSystemMetrics(metric) };
+    }
+    let index = index.max(1);
     unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, ctx: isize) -> i32 {
         let mut info: MONITORINFO = unsafe { zeroed() };
         info.cbSize = size_of::<MONITORINFO>() as u32;
@@ -274,10 +263,11 @@ fn screen_dimension(kind: &str, index: i32) -> i32 {
         } else {
             m.rcMonitor
         };
-        if kind.ends_with("WIDTH") {
-            rect.right - rect.left
-        } else {
-            rect.bottom - rect.top
+        match kind.rsplit('_').next() {
+            Some("WIDTH") => rect.right - rect.left,
+            Some("HEIGHT") => rect.bottom - rect.top,
+            Some("LEFT") => rect.left,
+            _ => rect.top,
         }
     })
 }

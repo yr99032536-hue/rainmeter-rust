@@ -1,6 +1,7 @@
 mod extra;
 mod player;
 pub(crate) mod stats;
+mod sysinfo;
 mod wifi;
 use super::{Options, integer_option, option, parse_number};
 use std::{

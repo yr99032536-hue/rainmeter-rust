@@ -23,6 +23,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_GdiPlus",
     "Win32_Media_Audio",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Authorization",
+    "Win32_System_Power",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
     "Win32_System_Diagnostics_ToolHelp",
@@ -59,4 +63,6 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_WinRT",
+    "Win32_Networking_NetworkListManager",
+    "Win32_System_Com",
 ] }

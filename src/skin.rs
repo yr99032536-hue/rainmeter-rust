@@ -2654,14 +2654,16 @@ fn parse_measure(
             && Path::new(dll)
                 .extension()
                 .is_none_or(|s| s.eq_ignore_ascii_case("dll"))
-            && (matches!(stem.as_str(), "webparser" | "mediakey" | "recyclemanager")
-                || (stem == "sysinfo"
-                    && matches!(
-                        option(options, "sysinfotype", "")
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "os_version" | "user_name"
-                    )))
+            && matches!(
+                stem.as_str(),
+                "webparser"
+                    | "mediakey"
+                    | "recyclemanager"
+                    | "sysinfo"
+                    | "nowplaying"
+                    | "wifistatus"
+                    | "process"
+            )
         {
             measure_type = stem;
         }

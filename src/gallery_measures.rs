@@ -496,9 +496,9 @@ pub fn windows_version() -> Result<(&'static str, f64), String> {
     })
 }
 
-fn registry_string(value: *const u16) -> Result<String, String> {
-    let mut buffer = [0u16; 24];
-    let mut size = size_of::<[u16; 24]>() as u32;
+pub(crate) fn registry_string(value: *const u16) -> Result<String, String> {
+    let mut buffer = [0u16; 256];
+    let mut size = size_of_val(&buffer) as u32;
     // SAFETY: The caller supplies a static nul-terminated name and the registry output is sized.
     let status = unsafe {
         RegGetValueW(
