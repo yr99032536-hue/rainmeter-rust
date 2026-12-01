@@ -84,6 +84,86 @@ impl Image {
         (self.0.width, self.0.height)
     }
 
+    pub fn draw_background(&self, dc: HDC, bounds: &RECT, margins: [i32; 4]) {
+        let Ok(graphics) = Graphics::from_dc(dc) else {
+            return;
+        };
+        let (w, h) = self.size();
+        let source = self.0.bounds();
+        if w == bounds.right && h == bounds.bottom {
+            let _ = self.0.paint(&graphics, bounds, &source, [255; 4], false);
+            return;
+        }
+        let stops = |extent: i32, low: i32, high: i32| {
+            let first = low.clamp(0, extent);
+            [0, first, (extent - high).max(first), extent]
+        };
+        let [l, t, r, b] = margins;
+        let sx = stops(w, l, r);
+        let sy = stops(h, t, b);
+        let dx = stops(bounds.right, sx[1], w - sx[2]);
+        let dy = stops(bounds.bottom, sy[1], h - sy[2]);
+        for y in 0..3 {
+            for x in 0..3 {
+                let src = RECT {
+                    left: sx[x],
+                    top: sy[y],
+                    right: sx[x + 1],
+                    bottom: sy[y + 1],
+                };
+                let dst = RECT {
+                    left: dx[x],
+                    top: dy[y],
+                    right: dx[x + 1],
+                    bottom: dy[y + 1],
+                };
+                let _ = self.0.paint(&graphics, &dst, &src, [255; 4], false);
+            }
+        }
+    }
+
+    pub fn draw_rotated(
+        &self,
+        dc: HDC,
+        bounds: &RECT,
+        pivot: [f32; 2],
+        radians: f32,
+        tint: [u8; 4],
+        effects: ImageEffects,
+    ) {
+        let Ok(graphics) = Graphics::from_dc(dc) else {
+            return;
+        };
+        let cx = (bounds.left as f32 + bounds.right as f32) * 0.5;
+        let cy = (bounds.top as f32 + bounds.bottom as f32) * 0.5;
+        let (sin, cos) = radians.sin_cos();
+        let [mut px, mut py] = pivot;
+        let (w, h) = self.size();
+        let mut sx = 1.0;
+        let mut sy = 1.0;
+        if effects.flip_x {
+            px -= w as f32;
+            sx = -1.0;
+        }
+        if effects.flip_y {
+            py -= h as f32;
+            sy = -1.0;
+        }
+        if graphics.set_transform([
+            cos * sx,
+            sin * sx,
+            -sin * sy,
+            cos * sy,
+            cx - cos * px + sin * py,
+            cy - sin * px - cos * py,
+        ]) {
+            let native = self.0.bounds();
+            let _ = self
+                .0
+                .paint(&graphics, &native, &native, tint, effects.greyscale);
+        }
+    }
+
     pub fn draw_effects(
         &self,
         dc: HDC,
@@ -318,10 +398,14 @@ impl Graphics {
         } else {
             (1.0, 0.0)
         };
+        self.set_transform([sx, 0.0, 0.0, sy, dx, dy])
+    }
+
+    fn set_transform(&self, [a, b, c, d, x, y]: [f32; 6]) -> bool {
         // SAFETY: Drawing owns this graphics context and the temporary native transform.
         unsafe {
             let Ok(matrix) = output("GdipCreateMatrix2", |out| {
-                gdip::GdipCreateMatrix2(sx, 0.0, 0.0, sy, dx, dy, out)
+                gdip::GdipCreateMatrix2(a, b, c, d, x, y, out)
             }) else {
                 return false;
             };
@@ -435,6 +519,16 @@ fn check(operation: &str, status: gdip::Status) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_pixel_bitmap(path: &Path) {
+    let bmp = [
+        66, 77, 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0,
+        24, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 34, 230,
+        0,
+    ];
+    std::fs::write(path, bmp).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -442,12 +536,7 @@ mod tests {
     fn shared_static_bitmap_has_identical_pixels_and_does_not_keep_sources_alive() {
         let path =
             std::env::temp_dir().join(format!("rainmeter-rust-image-{}.bmp", std::process::id()));
-        let bmp = [
-            66, 77, 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
-            0, 24, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
-            34, 230, 0,
-        ];
-        std::fs::write(&path, bmp).unwrap();
+        test_pixel_bitmap(&path);
         let first = Image::load_shared(&path).unwrap();
         let second = Image::load_shared(&path).unwrap();
         let separate = Image::load(&path).unwrap();

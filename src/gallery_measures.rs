@@ -1,9 +1,10 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{NonNull, null, null_mut};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use regex::Regex;
+use fancy_regex::Regex;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
@@ -22,7 +23,7 @@ pub struct WebMeasure {
 enum Source {
     Request {
         url: String,
-        pattern: Regex,
+        pattern: Arc<Regex>,
         finish_action: String,
         update_rate: u64,
         next_update: u64,
@@ -52,8 +53,9 @@ impl WebMeasure {
             }
             Source::Request {
                 url: url.to_owned(),
-                pattern: Regex::new(pattern)
-                    .map_err(|error| format!("WebParser RegExp: {error}"))?,
+                pattern: Arc::new(
+                    Regex::new(pattern).map_err(|error| format!("WebParser RegExp: {error}"))?,
+                ),
                 finish_action: finish_action.to_owned(),
                 update_rate: update_rate.max(1),
                 next_update: 0,
@@ -91,7 +93,10 @@ impl WebMeasure {
             .name("rainmeter-web-parser".into())
             .spawn(move || {
                 let result = request(&url).and_then(|body| {
-                    let captures = pattern.captures(&body).ok_or("WebParser found no match")?;
+                    let captures = pattern
+                        .captures(&body)
+                        .map_err(|error| error.to_string())?
+                        .ok_or("WebParser found no match")?;
                     Ok(captures
                         .iter()
                         .map(|capture| capture.map_or("", |value| value.as_str()).to_owned())
@@ -147,6 +152,10 @@ impl WebMeasure {
             Source::Request { captures, .. } => captures.get(index).map_or("", String::as_str),
             Source::Reference(_) => "",
         }
+    }
+
+    pub fn has_capture(&self, index: Option<usize>) -> bool {
+        matches!(&self.source, Source::Request {captures,..} if captures.get(index.unwrap_or(self.index)).is_some())
     }
 
     pub fn set_reference_value(&mut self, value: String) {
@@ -386,7 +395,7 @@ mod tests {
         });
         let mut source = WebMeasure::parse(
             &format!("http://{address}/up.dt?fixture=1#unused"),
-            "<update>(.*)</update>.*<link>(.*)</link>",
+            "(?siU)<update>(.*)</update>.*<link>(.*)(?=</link>)",
             0,
             600,
             "[!Update]",

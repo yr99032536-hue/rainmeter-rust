@@ -6,6 +6,12 @@ Rainmeter는 Windows 바탕화면을 꾸미는 오픈소스 프로그램입니�
 
 [Windows x64 다운로드](https://github.com/yr99032536-hue/rainmeter-rust/releases/latest)
 
+## v0.1.2에서 달라진 점
+
+- Lua 5.1, 레지스트리와 드라이브 정보, 원형 게이지와 히스토그램을 지원합니다. 날짜 형식과 언어, 측정값에 연동된 크기·글꼴·투명도, 버튼으로 바꾼 설정의 갱신도 개선했습니다.
+- WebNowPlaying이 로컬 포트를 열 수 없으면 Windows 미디어 세션을 사용합니다. YouTube 영상의 제목, 제작자, 썸네일, 재생 상태와 시간 표시를 실제로 확인했습니다.
+- 한 Windows PC에서 설치된 스킨 428개를 설정 검사에 통과시켰습니다. 이전에 실패하던 53개는 실제 창과 주요 동작을 확인했습니다. 그중 9개는 해당 BigSur 설치본에 누락된 공용 리소스를 복구한 상태에서 검증했습니다.
+
 ## 실제로 사용 중인 스킨 12개
 
 ![Rainmeter Rust에서 실행 중인 BigSur와 Frieren 스킨 12개. 날짜와 시계, 앱·웹 바로가기 7개, 독, 런처 버튼, 음악 플레이어, 오디오 시각화가 원래 배치에 표시된다.](docs/images/active-skins.png)
@@ -37,6 +43,8 @@ Rust 버전에서는 `--skin`으로 스킨 하나를 열거나 `--profile`에 �
 
 표는 프로그램별 5회 측정의 중앙값입니다. BigSur와 Frieren 스킨 12개에 EasyBlur, WebNowPlaying, AudioLevel을 연결했습니다. 위젯이 준비된 뒤 8초를 기다리고 12초 동안 측정했습니다. 시작과 끝에 같은 곡이 일시정지돼 있고 오디오 시각화가 무음인 구간을 맞췄습니다. CPU 시간은 회차에 따라 원본 6.455~113.376 ms, Rust 1.284~9.014 ms로 편차가 있었습니다. 이 결과는 해당 PC의 프로세스 자원 사용량이며, GPU 사용량이나 음악을 계속 재생하는 상황은 별도로 측정해야 합니다. [회차별 측정 데이터](bench/windows-x64.json)
 
+v0.1.2에 포함된 Windows 미디어 연동을 켠 상태에서 같은 12개 스킨으로 12초 동안 한 번 더 측정했습니다. Rust의 상주 메모리는 **64.4 MiB**, 전용 메모리는 **34.8 MiB**, 초당 CPU 시간은 **5.204 ms**였습니다. 위 표의 원본 기록보다 상주 메모리는 80.6%, 전용 메모리는 87.4%, 초당 CPU 시간은 91.7% 적었습니다. 원본은 WebNowPlaying DLL을 사용했고 최근 Rust 측정은 Windows 미디어 연동을 사용했습니다. 구성이 다른 두 시점의 관측값입니다.
+
 ## 예제 위젯 띄우기
 
 1. 최신 릴리스에서 이름이 `windows-x64.zip`으로 끝나는 파일을 받아 새 폴더에 풉니다. [다운로드 페이지](https://github.com/yr99032536-hue/rainmeter-rust/releases/latest)
@@ -61,13 +69,23 @@ ZIP에는 실행 파일, 플러그인 연결에 필요한 `Rainmeter.dll`, 예�
 
 검증한 12개 스킨에서는 클릭으로 앱과 링크 열기, Frieren 날짜 표시, BigSur Gallery와 외부 설정 도우미의 변경 사항 저장 및 화면 반영을 확인했습니다. EasyBlur 배경 흐림, AudioLevel 오디오 표시, WebNowPlaying 곡 정보와 앨범 표지도 확인했습니다. 다른 스킨의 호환성은 스킨에서 쓰는 표시 요소, 데이터 항목, 플러그인에 따라 달라집니다.
 
+### 새 스킨 하나가 뜨지 않을 때
+
+프로필을 열면 Rust가 활성 스킨을 하나씩 불러옵니다. 내장 Lua 5.1 인터프리터는 달력·타이머·일출 시각 같은 스킨의 스크립트를 실행합니다. Lua 초기화가 실패하거나 필요한 DLL을 찾지 못하면 해당 창을 건너뛰고 다른 위젯을 표시합니다. Gallery에서 다른 변형을 여는 도중 실패하면 기존 창을 유지합니다. 일반 실행에서는 실패한 파일과 이유를 `%LOCALAPPDATA%\Rainmeter Rust\logs\skin-errors.log`에 남깁니다.
+
+프로필 인수에 `--check`를 덧붙이면 창을 띄우지 않고 설정을 검사합니다. 한 항목이라도 읽지 못하면 종료 코드는 1입니다. 플러그인 DLL을 불러오고 첫 화면을 그리는 단계는 실제 실행에서 확인할 수 있습니다. 설치 폴더 전체의 스킨 변형을 검사하려면 다음 명령을 사용하세요.
+
+```powershell
+python bench/check-installed-skins.py .\target\release\rainmeter-rust.exe "$env:USERPROFILE\Documents\Rainmeter\Skins" .\skin-check.csv
+```
+
 ### 음악 위젯에 곡 정보가 안 뜰 때
 
-WebNowPlaying은 이 PC의 로컬 포트 8974를 사용합니다. Windows가 이 포트를 예약했거나 다른 프로그램이 사용 중이면, v0.1.1부터는 다른 위젯이 계속 시작되고 WebNowPlaying만 건너뜁니다. 곡 제목, 앨범 표지, 재생 제어는 포트가 비어 있는 상태에서 Rainmeter Rust를 다시 시작하면 사용할 수 있습니다.
+WebNowPlaying 브라우저 연결은 로컬 포트 8974를 사용합니다. 이 포트를 열 수 없거나 DLL이 없으면 Rainmeter Rust가 Windows에 등록된 미디어 세션에서 제목, 제작자, 썸네일, 재생 상태와 시간을 읽습니다. 브라우저가 Windows에 세션을 제공하는 영상이나 음악에서 이 방식이 작동합니다. 이 경로에서 브라우저별 볼륨과 원본 커버 URL은 제공되지 않습니다.
 
 ## 소스에서 빌드하기
 
-Windows x64용 Rust 툴체인과 링커가 필요합니다. MSVC 툴체인을 사용한다면 Visual Studio Build Tools의 C++ 빌드 도구를 설치합니다.
+Windows x64용 Rust 툴체인과 Lua를 빌드할 C 컴파일러가 필요합니다. MSVC에서는 Visual Studio Build Tools의 C++ 빌드 도구를, GNU에서는 MinGW 호환 컴파일러와 dlltool을 사용합니다. 배포 실행 파일에는 인터프리터가 포함됩니다.
 
 ```powershell
 cargo build --locked --workspace --release

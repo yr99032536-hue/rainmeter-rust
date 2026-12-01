@@ -17,9 +17,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 mod actions;
 mod clock;
+mod conditions;
+mod dynamic;
 mod formula;
+mod histogram;
 mod ini;
+mod native;
 mod profile;
+mod registry;
+mod script;
 
 pub use profile::{Profile, Selection};
 
@@ -33,9 +39,15 @@ pub struct Skin {
     pub height: i32,
     pub interval_ms: u32,
     dynamic_window_size: bool,
+    has_dynamic_geometry: bool,
     pub background: Color,
+    pub background_image: Option<Image>,
+    background_mode: i32,
+    pub background_margins: [i32; 4],
     pub meters: Vec<Meter>,
     measures: Vec<Measure>,
+    conditions: conditions::Conditions,
+    variable_formulas: Vec<(usize, String)>,
     plugin_config: Option<PluginConfig>,
     plugins: Option<PluginHost>,
     plugin_options: Vec<(String, Options)>,
@@ -47,8 +59,12 @@ pub struct Skin {
     mouse: MouseActions,
     tooltip: Option<Tooltip>,
     pub menu: Vec<MenuEntry>,
+    config_aliases: Options,
     variables: Options,
     binding_buffer: String,
+    script_templates: Option<script::Templates>,
+    pub(crate) script_error: Option<String>,
+    updating_measures: Vec<usize>,
     window: HWND,
 }
 
@@ -60,6 +76,8 @@ pub struct SkinChanges {
 }
 
 pub enum SkinEffect {
+    Delay(u32, DelayedActions),
+    EmptyRecycleBin(bool),
     Open(String),
     Menu(bool),
     GroupFade(String),
@@ -69,9 +87,15 @@ pub enum SkinEffect {
     RefreshGroup(String),
     Update,
     Deactivate(Option<String>),
-    Activate(String, Option<String>),
+    Activate {
+        config: String,
+        file: Option<String>,
+        toggle: bool,
+    },
     WriteKey(Vec<String>),
 }
+
+pub struct DelayedActions(Vec<actions::Command>);
 
 pub struct MenuEntry {
     pub title: String,
@@ -164,6 +188,7 @@ struct PluginConfig {
 
 pub struct Meter {
     pub name: String,
+    groups: Vec<String>,
     pub x: i32,
     pub y: i32,
     position: [MeterPosition; 2],
@@ -176,9 +201,10 @@ pub struct Meter {
     mouse: MouseActions,
     tooltip: Option<Tooltip>,
     binding: Binding,
+    numeric_options: Box<[dynamic::NumericOption]>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MeterPosition {
     Absolute(i32),
     Relative(i32),
@@ -208,8 +234,40 @@ impl Meter {
             write_pieces(text_buffer, hidden, measures, tick, 10);
             self.visible = !meter_hidden(text_buffer);
         }
+        let mut numeric_changed = false;
+        for property in &mut self.numeric_options {
+            numeric_changed |= property.update(
+                measures,
+                tick,
+                text_buffer,
+                &mut self.position,
+                &mut self.width,
+                &mut self.height,
+                &mut self.kind,
+            );
+        }
         let binding_changed = self.update_binding(measures, tick, text_buffer, reload_image);
-        old_visibility != self.visible || binding_changed
+        let angle_changed = if let MeterKind::Image {
+            rotation: Some(r),
+            image,
+            ..
+        } = &mut self.kind
+        {
+            let measure = &measures[r.measure];
+            let fraction = if r.remainder > 0 {
+                (measure.number(tick) as i64 % i64::from(r.remainder)) as f64
+                    / f64::from(r.remainder)
+            } else {
+                measure.fraction(tick)
+            };
+            let angle = (r.start + r.sweep * fraction) as f32;
+            let changed = r.angle != angle;
+            r.angle = angle;
+            changed && self.visible && image.is_some()
+        } else {
+            false
+        };
+        old_visibility != self.visible || binding_changed || angle_changed || numeric_changed
     }
 
     pub fn left(&self) -> i32 {
@@ -263,10 +321,27 @@ impl Meter {
         reload_image: bool,
     ) -> bool {
         match (&mut self.binding, &mut self.kind) {
+            (_, MeterKind::Histogram { graph, .. }) => {
+                graph.update(measures, tick, self.width, self.height) && self.visible
+            }
+            (
+                Binding::RoundLine { measure, remainder },
+                MeterKind::RoundLine { line, fraction, .. },
+            ) => {
+                let m = &measures[*measure];
+                let next = if *remainder > 0 {
+                    (m.number(tick) as i64 % i64::from(*remainder)) as f64 / f64::from(*remainder)
+                } else {
+                    m.fraction(tick)
+                };
+                let changed = *fraction != next;
+                *fraction = next;
+                self.visible && line.color[3] != 0 && changed
+            }
             (
                 Binding::Text {
                     pieces,
-                    decimals,
+                    format,
                     inline_rules,
                 },
                 MeterKind::Text {
@@ -283,7 +358,7 @@ impl Meter {
                     ..
                 },
             ) => {
-                write_pieces(text_buffer, pieces, measures, tick, *decimals);
+                write_pieces(text_buffer, pieces, measures, tick, *format);
                 let styled = if inline_rules.is_empty() {
                     false
                 } else {
@@ -358,6 +433,15 @@ impl Meter {
 }
 
 pub enum MeterKind {
+    Histogram {
+        graph: histogram::Histogram,
+        background: Color,
+    },
+    RoundLine {
+        line: crate::shape::RoundLine,
+        fraction: f64,
+        background: Color,
+    },
     Text {
         text: String,
         size: f64,
@@ -383,10 +467,11 @@ pub enum MeterKind {
         background: Color,
         frame: Option<[i32; 4]>,
         effects: ImageEffects,
+        rotation: Option<Rotation>,
     },
     Shape {
         rectangle: [i32; 4],
-        radius: f32,
+        outline: crate::shape::Outline,
         fill: Paint,
         stroke: Option<(Paint, f32)>,
     },
@@ -404,6 +489,26 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+}
+
+impl TextAlign {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "center" => Some(Self::Center),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+pub struct Rotation {
+    measure: usize,
+    remainder: i32,
+    start: f64,
+    sweep: f64,
+    pub angle: f32,
+    pub pivot: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -429,11 +534,20 @@ struct Section {
 }
 
 enum MeasureKind {
+    Script(Box<script::Script>),
+    Native(Box<native::NativeMeasure>),
     Number(f64),
     Counter,
+    Calculated {
+        expression: Box<formula::Expression>,
+        value: f64,
+    },
     Time {
-        format: String,
+        format: clock::Format,
         value: String,
+        numeric: f64,
+        seconds: f64,
+        source: Option<Box<formula::Expression>>,
     },
     Text(String),
     SystemVersion(&'static str, f64),
@@ -449,6 +563,8 @@ enum MeasureKind {
 
 struct Measure {
     name: String,
+    groups: Vec<String>,
+    on_update: String,
     kind: MeasureKind,
     min: f64,
     max: f64,
@@ -456,7 +572,8 @@ struct Measure {
     invert: bool,
     disabled: bool,
     divider: i32,
-    substitutions: Vec<(String, String)>,
+    substitutions: Vec<Substitution>,
+    dynamic_string: Option<Vec<TextPiece>>,
     action: Option<MeasureAction>,
 }
 
@@ -469,14 +586,17 @@ struct MeasureAction {
 
 enum MeasurePredicate {
     Matches(regex::Regex),
-    Below(f64),
 }
 
 enum Binding {
     Static,
+    RoundLine {
+        measure: usize,
+        remainder: u32,
+    },
     Text {
         pieces: Vec<TextPiece>,
-        decimals: usize,
+        format: NumberFormat,
         inline_rules: Vec<InlineRule>,
     },
     Bar(usize),
@@ -499,27 +619,43 @@ impl Skin {
         skins_root: Option<&Path>,
     ) -> Result<(Self, Vec<String>), String> {
         let path = &selection.path;
-        let (sections, mut variables, mut warnings, settings_files) =
-            ini::read(path, skins_root).map_err(|error| format!("{}: {error}", path.display()))?;
-        display_variables(&mut variables, selection);
+        let mut builtins = Options::new();
+        display_variables(&mut builtins, selection);
         if let Some(settings) = &selection.settings_dir {
-            variables.insert(
+            builtins.insert(
                 "settingspath".into(),
                 settings.join("").to_string_lossy().into_owned(),
             );
+            builtins.insert(
+                "addonspath".into(),
+                settings
+                    .join("Addons")
+                    .join("")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
         if let Some(program) = &selection.program_dir {
-            variables.insert(
+            builtins.insert(
                 "programpath".into(),
                 program.join("").to_string_lossy().into_owned(),
             );
         }
+        let (sections, variables, mut warnings, settings_files) =
+            ini::read_with_variables(path, skins_root, builtins)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
         if let Some(resources) = variables.get("@") {
             crate::desktop::load_private_fonts(Path::new(resources));
         }
         let mut skin = Self::from_sections(&sections, &variables, path, &mut warnings)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         skin.settings_files = settings_files;
+        for measure in &skin.measures {
+            if let MeasureKind::Script(lua) = &measure.kind {
+                skin.settings_files
+                    .insert(lua.path.clone(), FileStamp::read(&lua.path));
+            }
+        }
         Ok((skin, warnings))
     }
 
@@ -551,31 +687,103 @@ impl Skin {
                 .unwrap_or(&Options::new()),
             variables,
         );
-        let interval_ms = match option(&settings, "update", "1000").parse::<i32>() {
-            Ok(-1) => 0,
-            Ok(value) if value > 0 => value as u32,
-            _ => return Err("[Rainmeter] Update must be positive or -1".into()),
+        let raw_interval = option(&settings, "update", "1000");
+        let interval_ms = match option_number(raw_interval, 1000.0)? as i32 {
+            n if n < 0 => 0,
+            0 => 10, // USER_TIMER_MINIMUM applied by SetTimer.
+            n => n as u32,
         };
-        let background = if option(&settings, "backgroundmode", "0") == "2" {
+        let background_mode = integer_option(&settings, "backgroundmode", 0)?;
+        let background = if background_mode == 2 {
             color_option(&settings, "solidcolor", TRANSPARENT)?
         } else {
             TRANSPARENT
         };
 
+        let mut background_margins = [0; 4];
+        if let Some(raw) = settings.get("backgroundmargins") {
+            for (output, field) in background_margins.iter_mut().zip(raw.split(',')) {
+                *output = (parse_number(field.trim())? as i32).max(0);
+            }
+        }
+        let background_image = match (background_mode, option(&settings, "background", "")) {
+            (_, "") | (1 | 2, _) => None,
+            (0 | 3, file) => {
+                let folder = path.parent().unwrap_or_else(|| Path::new("."));
+                Some(Image::load_shared(&folder.join(file))?)
+            }
+            (mode, _) => return Err(format!("unsupported BackgroundMode={mode}")),
+        };
         let mut measures = Vec::new();
         let mut plugin_options = Vec::new();
-        let mut measure_names = HashMap::new();
-        for section in sections {
-            if !section.options.contains_key("measure") {
-                continue;
-            }
+        let measure_sections: Vec<_> = sections
+            .iter()
+            .filter_map(|section| {
+                let raw = section.options.get("measure")?;
+                let kind = expand_variables(raw, variables, 0).to_ascii_lowercase();
+                // Rainmeter leaves invalid measure declarations out of its section lookup.
+                // Valid measures that this host cannot run still fail during parse_measure.
+                if !matches!(
+                    kind.as_str(),
+                    "cpu"
+                        | "mediakey"
+                        | "memory"
+                        | "netin"
+                        | "netout"
+                        | "nettotal"
+                        | "nowplaying"
+                        | "physicalmemory"
+                        | "swapmemory"
+                        | "freediskspace"
+                        | "uptime"
+                        | "time"
+                        | "plugin"
+                        | "process"
+                        | "recyclemanager"
+                        | "registry"
+                        | "calc"
+                        | "script"
+                        | "string"
+                        | "sysinfo"
+                        | "loop"
+                        | "webparser"
+                        | "wifistatus"
+                ) {
+                    warnings.push(format!(
+                        "[{}] invalid Measure={kind} is ignored",
+                        section.name
+                    ));
+                    return None;
+                }
+                Some(section)
+            })
+            .collect();
+        let measure_names: HashMap<String, usize> = measure_sections
+            .iter()
+            .enumerate()
+            .map(|(index, section)| (section.name.clone(), index))
+            .collect();
+        for section in measure_sections {
             let options = expand_options(&section.options, variables);
-            let measure = parse_measure(&section.name, &options)
-                .map_err(|error| format!("[{}] {error}", section.name))?;
+            if option(&options, "measure", "").eq_ignore_ascii_case("calc")
+                && option(&options, "formula", "").matches('#').count() >= 2
+            {
+                warnings.push(format!(
+                    "[{}] Calc has an undefined variable in {}; its initial value is zero",
+                    section.name,
+                    option(&options, "formula", "")
+                ));
+            }
+            let measure = parse_measure(
+                &section.name,
+                &options,
+                &measure_names,
+                path.parent().unwrap_or(Path::new(".")),
+            )
+            .map_err(|error| format!("[{}] {error}", section.name))?;
             if matches!(measure.kind, MeasureKind::Plugin { .. }) {
                 plugin_options.push((section.name.clone(), options));
             }
-            measure_names.insert(section.name.clone(), measures.len());
             measures.push(measure);
         }
 
@@ -586,26 +794,17 @@ impl Skin {
             if !section.options.contains_key("meter") {
                 continue;
             }
-            let options = expand_options(&section.options, variables);
-            let mut styled = Options::new();
-            for style in option(&options, "meterstyle", "").split('|') {
-                if let Some(style) =
-                    options_by_section.get(style.trim().to_ascii_lowercase().as_str())
-                {
-                    styled.extend(expand_options(style, variables));
-                }
-            }
-            styled.extend(options);
-            for value in styled.values_mut() {
-                *value = replace_current_section(value, &section.name);
-            }
+            let mut styled =
+                styled_meter_options(&section.name, &section.options, variables, |key| {
+                    options_by_section.get(key).copied()
+                });
             if option(&styled, "meter", "").eq_ignore_ascii_case("text") {
                 warnings.push(format!("[{}] invalid Meter=Text is ignored", section.name));
                 continue;
             }
             let meter = parse_meter(
                 &section.name,
-                &styled,
+                &mut styled,
                 &measures,
                 &measure_names,
                 path,
@@ -620,11 +819,33 @@ impl Skin {
         }
 
         let mut skin = Self {
+            script_templates: measures
+                .iter()
+                .any(|m| matches!(m.kind, MeasureKind::Script(_)))
+                .then(|| {
+                    script::Templates::new(
+                        path,
+                        sections,
+                        &measure_names,
+                        accurate_text,
+                        private_fonts.clone(),
+                    )
+                }),
+            script_error: None,
+            updating_measures: Vec::new(),
             width: 1,
             height: 1,
             interval_ms,
             dynamic_window_size: option(&settings, "dynamicwindowsize", "0") == "1",
+            has_dynamic_geometry: meters.iter().any(|m| {
+                m.numeric_options
+                    .iter()
+                    .any(dynamic::NumericOption::affects_layout)
+            }),
             background,
+            background_image,
+            background_mode,
+            background_margins,
             meters,
             plugin_config: measures
                 .iter()
@@ -639,6 +860,18 @@ impl Skin {
                     variables: variables.clone(),
                 }),
             measures,
+            conditions: conditions::Conditions::read(sections, variables, &measure_names, warnings),
+            variable_formulas: sections
+                .iter()
+                .filter_map(|section| {
+                    let raw = section.options.get("formula")?;
+                    (option(&section.options, "measure", "").eq_ignore_ascii_case("calc")
+                        && option(&section.options, "dynamicvariables", "0") == "1"
+                        && raw.contains('#'))
+                    .then(|| measure_names.get(&section.name).map(|i| (*i, raw.clone())))
+                    .flatten()
+                })
+                .collect(),
             plugins: None,
             plugin_options,
             refresh: option(&settings, "onrefreshaction", "").into(),
@@ -648,6 +881,11 @@ impl Skin {
             mouse: MouseActions::read(&settings),
             tooltip: Tooltip::read(&settings, &measure_names)?,
             menu: menu_entries(&settings),
+            config_aliases: sections
+                .iter()
+                .find(|section| section.name == "configaliases")
+                .map(|section| expand_options(&section.options, variables))
+                .unwrap_or_default(),
             variables: variables.clone(),
             folder: path
                 .parent()
@@ -661,16 +899,88 @@ impl Skin {
         Ok(skin)
     }
 
+    pub fn config_target(&self, config: &str, file: Option<&str>) -> (String, Option<String>) {
+        let config = config.replace('/', "\\");
+        let key = config.to_ascii_lowercase();
+        if let Some(file) = file
+            && let Some(target) = self
+                .config_aliases
+                .get(&format!("{key}\\{}", file.to_ascii_lowercase()))
+            && let Some((folder, variant)) = target.rsplit_once('\\')
+            && !folder.is_empty()
+            && !variant.is_empty()
+        {
+            return (folder.to_owned(), Some(variant.to_owned()));
+        }
+        let prefix = std::iter::once(key.len())
+            .chain(key.rmatch_indices('\\').map(|(index, _)| index))
+            .find_map(|end| {
+                self.config_aliases
+                    .get(&key[..end])
+                    .filter(|target| !target.is_empty())
+                    .map(|target| (end, target))
+            });
+        let resolved = prefix.map_or(config.clone(), |(end, target)| {
+            format!("{target}{}", &config[end..])
+        });
+        (resolved, file.map(str::to_owned))
+    }
+
+    pub fn write_snapshot(
+        &self,
+        output: &mut impl std::io::Write,
+        tick: u64,
+    ) -> std::io::Result<()> {
+        writeln!(output, "snapshot\t{tick}")?;
+        for measure in &self.measures {
+            let mut value = String::new();
+            measure.write_text(&mut value, tick, 5);
+            writeln!(
+                output,
+                "sample\t{}\t{}\t{}",
+                measure.name,
+                measure.number(tick),
+                value.replace(['\r', '\n', '\t'], " ")
+            )?;
+        }
+        for meter in &self.meters {
+            let detail = match &meter.kind {
+                MeterKind::RoundLine { line, fraction, .. } => {
+                    format!("fraction={fraction:.8} color={:?}", line.color)
+                }
+                MeterKind::Histogram { graph, .. } => graph.snapshot(),
+                MeterKind::Text { text, .. } => text.replace(['\r', '\n', '\t'], " "),
+                MeterKind::Image { tint, .. } => format!("alpha={}", tint[3]),
+                _ => String::new(),
+            };
+            writeln!(
+                output,
+                "surface\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                meter.name, meter.visible, meter.x, meter.y, meter.width, meter.height, detail
+            )?;
+        }
+        output.flush()
+    }
+
     pub fn layout(&mut self) {
+        self.layout_for_change(false);
+    }
+
+    fn layout_for_change(&mut self, position_changed: bool) {
         if self.dynamic_window_size {
             self.layout_meters();
+        } else if self.has_dynamic_geometry || position_changed {
+            let (w, h) = (self.width, self.height);
+            self.layout_meters();
+            (self.width, self.height) = (w, h);
         }
     }
 
     fn layout_meters(&mut self) {
         let mut previous = [0i32; 4];
-        let mut width = 1;
-        let mut height = 1;
+        let [left, top, right, bottom] = self.background_margins;
+        let mut width = left.max(1);
+        let mut height = top.max(1);
         for meter in self
             .meters
             .iter_mut()
@@ -683,7 +993,7 @@ impl Skin {
             let meter_height = if meter.visible { meter.height } else { 0 };
             width = width.max(bounds.left.saturating_add(meter_width));
             height = height.max(bounds.top.saturating_add(meter_height));
-            previous = [bounds.left, bounds.top, meter_width, meter_height];
+            previous = [meter.x, meter.y, meter_width, meter_height];
         }
         if self.meters.iter().any(|meter| meter.container.is_some()) {
             let mut containers = HashMap::new();
@@ -703,7 +1013,7 @@ impl Skin {
                     meter.x = meter.position[0].resolve(previous[0], previous[2]);
                     meter.y = meter.position[1].resolve(previous[1], previous[3]);
                     *previous = [
-                        meter.left(),
+                        meter.x,
                         meter.y,
                         if meter.visible { meter.width } else { 0 },
                         if meter.visible { meter.height } else { 0 },
@@ -711,8 +1021,17 @@ impl Skin {
                 }
             }
         }
-        self.width = width;
-        self.height = height;
+        self.width = width.saturating_add(right);
+        self.height = height.saturating_add(bottom);
+        if let Some(image) = &self.background_image {
+            let (w, h) = image.size();
+            if self.background_mode == 0 {
+                (self.width, self.height) = (w, h);
+            } else {
+                self.width = self.width.max(w);
+                self.height = self.height.max(h);
+            }
+        }
     }
 
     pub fn initialize_plugins(&mut self, window: HWND, dirs: &[PathBuf]) -> Result<(), String> {
@@ -732,7 +1051,8 @@ impl Skin {
             if let MeasureKind::Plugin { name, instance, .. } = &mut measure.kind {
                 let Some(plugin) = host.load(name, &measure.name, 0.0).map_err(|error| {
                     format!("{} [{}] {error}", config.path.display(), measure.name)
-                })? else {
+                })?
+                else {
                     continue;
                 };
                 measure.max = configured_plugin_max(
@@ -747,7 +1067,7 @@ impl Skin {
     }
 
     pub fn reuse_plugins_from(&mut self, current: &mut Skin) -> bool {
-        if self.plugin_options != current.plugin_options {
+        if self.plugin_options != current.plugin_options || self.script_templates.is_some() {
             return false;
         }
         self.window = current.window;
@@ -858,11 +1178,37 @@ impl Skin {
     }
 
     pub fn apply_actions(&mut self, action: &str, tick: u64) -> SkinChanges {
+        self.resume_actions(DelayedActions(actions::commands(action)), tick)
+    }
+
+    pub fn resume_actions(&mut self, commands: DelayedActions, tick: u64) -> SkinChanges {
+        let mut changes = self.apply_commands(commands.0, tick);
+        if self.script_templates.is_some() {
+            for _ in 0..16 {
+                let mut pending = Vec::new();
+                for measure in &self.measures {
+                    if let MeasureKind::Script(lua) = &measure.kind {
+                        pending.extend(lua.take_commands());
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                self.apply_script_commands(pending, tick, &mut changes);
+            }
+            self.rebuild_script_meters(tick, &mut changes);
+        }
+        changes
+    }
+
+    fn apply_commands(&mut self, commands: Vec<actions::Command>, tick: u64) -> SkinChanges {
         let mut changes = SkinChanges::default();
-        for action in actions::commands(action) {
+        let mut position_changed = false;
+        let mut pending = commands.into_iter();
+        while let Some(action) = pending.next() {
             let actions::Command::Bang(command) = action else {
                 if let actions::Command::Open(raw) = action
-                    && let Some(raw) = self.open_target(raw)
+                    && let Some(raw) = self.open_target(&raw)
                 {
                     changes.effects.push(SkinEffect::Open(raw));
                 }
@@ -871,8 +1217,84 @@ impl Skin {
             let Some((verb, arguments)) = command.split_first() else {
                 continue;
             };
-            let command = verb.to_ascii_lowercase();
+            let mut command = verb.to_ascii_lowercase();
+            if let Some(legacy) = command.strip_prefix("!rainmeter") {
+                command = format!("!{legacy}");
+            }
+            let expanded;
+            let arguments = if arguments.iter().any(|arg| arg.contains('#')) {
+                expanded = arguments
+                    .iter()
+                    .map(|arg| expand_variables(arg, &self.variables, 0))
+                    .collect::<Vec<_>>();
+                expanded.as_slice()
+            } else {
+                arguments
+            };
             match (command.as_str(), arguments) {
+                ("!delay", [interval]) => {
+                    if let Ok(ms) = parse_number(interval)
+                        && ms >= 1.0
+                        && !pending.as_slice().is_empty()
+                    {
+                        changes.effects.push(SkinEffect::Delay(
+                            ms as u32,
+                            DelayedActions(pending.collect()),
+                        ));
+                        break;
+                    }
+                }
+                (
+                    "!enablemeasure"
+                    | "!enablemeasuregroup"
+                    | "!disablemeasure"
+                    | "!disablemeasuregroup"
+                    | "!togglemeasure"
+                    | "!togglemeasuregroup"
+                    | "!updatemeasure"
+                    | "!updatemeasuregroup",
+                    [target, ..],
+                ) => {
+                    let is_group = command.ends_with("group");
+                    for index in 0..self.measures.len() {
+                        let m = &mut self.measures[index];
+                        let matches = if is_group {
+                            m.groups.iter().any(|g| g.eq_ignore_ascii_case(target))
+                        } else {
+                            target == "*" || m.name.eq_ignore_ascii_case(target)
+                        };
+                        if !matches {
+                            continue;
+                        }
+                        if command.starts_with("!update") {
+                            if !self.window.is_null() {
+                                self.sample_one(index, tick, &clock::local(), true, &mut changes);
+                            }
+                        } else {
+                            m.disabled = if command.starts_with("!toggle") {
+                                !m.disabled
+                            } else {
+                                command.starts_with("!disable")
+                            };
+                        }
+                    }
+                }
+                ("!setvariable", [key, value]) => {
+                    let key = key.to_ascii_lowercase();
+                    let value = if value.starts_with('(') && value.ends_with(')') {
+                        parse_number(value)
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|_| value.clone())
+                    } else {
+                        self.action_value(value, tick)
+                    };
+                    if self.variables.get(&key) != Some(&value) {
+                        self.variables.insert(key.clone(), value);
+                        self.conditions.variables_changed(&self.variables);
+                        self.rebind_variable_formulas(tick);
+                        self.script_variable_changed(&key);
+                    }
+                }
                 ("!settransparency", [value, ..]) => changes.opacity = value.parse::<u8>().ok(),
                 ("!skinmenu", _) => changes.effects.push(SkinEffect::Menu(false)),
                 ("!skincustommenu", _) => changes.effects.push(SkinEffect::Menu(true)),
@@ -894,12 +1316,18 @@ impl Skin {
                 ("!refreshgroup", [group, ..]) => changes
                     .effects
                     .push(SkinEffect::RefreshGroup(group.clone())),
-                ("!activateconfig", [config, ..]) => changes.effects.push(SkinEffect::Activate(
-                    config.clone(),
-                    arguments.get(1).cloned(),
-                )),
+                ("!activateconfig" | "!toggleconfig", [config, ..]) => {
+                    changes.effects.push(SkinEffect::Activate {
+                        config: config.clone(),
+                        file: arguments.get(1).cloned(),
+                        toggle: command == "!toggleconfig",
+                    })
+                }
                 ("!writekeyvalue", [_, _, _, ..]) => {
                     let mut values = arguments.to_vec();
+                    if self.web_value_unavailable(&values[2]) {
+                        continue;
+                    }
                     values[2] = self.action_value(&values[2], tick);
                     changes.effects.push(SkinEffect::WriteKey(values));
                 }
@@ -919,13 +1347,21 @@ impl Skin {
                         }
                     }
                 }
-                ("!showmeter" | "!hidemeter", [meter, ..]) => {
-                    if let Some(meter) = self
-                        .meters
-                        .iter_mut()
-                        .find(|candidate| candidate.name.eq_ignore_ascii_case(meter))
-                    {
-                        let visible = command == "!showmeter";
+                (
+                    "!showmeter" | "!hidemeter" | "!showmetergroup" | "!hidemetergroup",
+                    [target, ..],
+                ) => {
+                    for meter in self.meters.iter_mut().filter(|meter| {
+                        if command.ends_with("group") {
+                            meter
+                                .groups
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(target))
+                        } else {
+                            meter.name.eq_ignore_ascii_case(target)
+                        }
+                    }) {
+                        let visible = command.starts_with("!show");
                         changes.drawing_changed |= meter.visible != visible;
                         meter.visible = visible;
                         // Rainmeter also overwrites Hidden in the skin's option table.
@@ -933,17 +1369,39 @@ impl Skin {
                     }
                 }
                 ("!commandmeasure", [measure, value, ..]) => {
-                    if let Some(measure) = self
+                    if let Some(index) = self
                         .measures
-                        .iter_mut()
-                        .find(|candidate| candidate.name.eq_ignore_ascii_case(measure))
+                        .iter()
+                        .position(|candidate| candidate.name.eq_ignore_ascii_case(measure))
                     {
-                        match &mut measure.kind {
+                        if matches!(self.measures[index].kind, MeasureKind::Script(_)) {
+                            let snapshot = script::snapshot(&self.measures, tick);
+                            if let MeasureKind::Script(lua) = &mut self.measures[index].kind
+                                && let Err(error) = lua.command(value, &self.variables, snapshot)
+                            {
+                                self.script_error = Some(error);
+                            }
+                            continue;
+                        }
+                        match &mut self.measures[index].kind {
                             MeasureKind::Plugin {
                                 instance: Some(plugin),
                                 ..
                             } => plugin.execute(value),
                             MeasureKind::MediaKey => crate::desktop::send_media_key(value),
+                            MeasureKind::Native(native) if native.is_recycle_bin() => {
+                                if value.eq_ignore_ascii_case("OpenBin") {
+                                    changes
+                                        .effects
+                                        .push(SkinEffect::Open("shell:RecycleBinFolder".into()));
+                                } else if value.eq_ignore_ascii_case("EmptyBin")
+                                    || value.eq_ignore_ascii_case("EmptyBinSilent")
+                                {
+                                    changes.effects.push(SkinEffect::EmptyRecycleBin(
+                                        value.eq_ignore_ascii_case("EmptyBinSilent"),
+                                    ));
+                                }
+                            }
                             MeasureKind::WebParser(web) if value.eq_ignore_ascii_case("Update") => {
                                 web.force_update();
                                 web.start(tick, self.window);
@@ -952,13 +1410,53 @@ impl Skin {
                         }
                     }
                 }
-                ("!setoption", [name, key, value, ..]) => {
+                ("!setoption", [name, key, value, remaining @ ..]) => {
+                    // Expanded color variables can contain whitespace after component separators.
+                    let mut combined;
+                    let value = if !remaining.is_empty()
+                        && value.ends_with(',')
+                        && (key.to_ascii_lowercase().ends_with("color")
+                            || key.eq_ignore_ascii_case("imagetint"))
+                    {
+                        combined = value.clone();
+                        for part in remaining {
+                            if !combined.ends_with(',') {
+                                break;
+                            }
+                            combined.push_str(part);
+                        }
+                        &combined
+                    } else {
+                        value
+                    };
+                    if self.script_option_changed(name, key, value) {
+                        continue;
+                    }
                     if let Some(meter) = self
                         .meters
                         .iter_mut()
                         .find(|meter| meter.name.eq_ignore_ascii_case(name))
                     {
                         match (&mut meter.kind, key.to_ascii_lowercase().as_str()) {
+                            (_, key @ ("x" | "y")) => {
+                                let axis = usize::from(key == "y");
+                                if let Some(position) = read_position(value, None) {
+                                    position_changed |= meter.position[axis] != position;
+                                    meter.position[axis] = position;
+                                }
+                            }
+                            (MeterKind::Text { align, .. }, "stringalign") => {
+                                if let Some(next) = TextAlign::parse(value) {
+                                    position_changed |= *align != next;
+                                    *align = next;
+                                }
+                            }
+                            (MeterKind::RoundLine { line, .. }, "linecolor") => {
+                                if let Ok(next) = parse_color(value) {
+                                    changes.drawing_changed |= meter.visible && line.color != next;
+                                    line.color = next;
+                                }
+                            }
                             (MeterKind::Text { color, text, .. }, "fontcolor") => {
                                 if let Ok(value) = parse_color(value) {
                                     changes.drawing_changed |= meter.visible
@@ -1001,10 +1499,33 @@ impl Skin {
                 _ => {}
             }
         }
+        changes.drawing_changed |= position_changed;
         if changes.drawing_changed {
-            self.layout();
+            self.layout_for_change(position_changed);
         }
         changes
+    }
+
+    fn rebind_variable_formulas(&mut self, tick: u64) {
+        if self.variable_formulas.is_empty() {
+            return;
+        }
+        let names = self
+            .measures
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.name.clone(), i))
+            .collect();
+        for (index, template) in &self.variable_formulas {
+            let source = expand_variables(template, &self.variables, 0);
+            if let Ok(expression) = formula::Expression::parse(&source, &names) {
+                let old = self.measures[*index].number(tick);
+                self.measures[*index].kind = MeasureKind::Calculated {
+                    expression: Box::new(expression),
+                    value: old,
+                };
+            }
+        }
     }
 
     fn action_value(&self, text: &str, tick: u64) -> String {
@@ -1021,6 +1542,33 @@ impl Skin {
             return result;
         }
         expand_variables(text, &self.variables, 0)
+    }
+
+    // A pending or failed request has no value to persist. A successful empty capture
+    // and an explicitly empty literal can still clear a setting.
+    fn web_value_unavailable(&self, raw: &str) -> bool {
+        let Some(name) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        let lookup = |name: &str| {
+            self.measures.iter().find_map(|m| {
+                if m.name.eq_ignore_ascii_case(name)
+                    && let MeasureKind::WebParser(web) = &m.kind
+                {
+                    Some(web)
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(web) = lookup(name) else {
+            return false;
+        };
+        if let Some((parent, index)) = web.reference() {
+            !lookup(parent).is_some_and(|p| p.has_capture(Some(index)))
+        } else {
+            !web.has_capture(None)
+        }
     }
 
     fn open_target(&self, raw: &str) -> Option<String> {
@@ -1042,33 +1590,169 @@ impl Skin {
             .then_some(url)
     }
 
+    fn sample_one(
+        &mut self,
+        index: usize,
+        tick: u64,
+        local_time: &SYSTEMTIME,
+        force: bool,
+        changes: &mut SkinChanges,
+    ) {
+        if !self.updating_measures.is_empty() && self.updating_measures.contains(&index) {
+            return;
+        }
+        let due = if force {
+            !self.measures[index].disabled
+        } else {
+            self.measures[index].due(tick)
+        };
+        self.updating_measures.push(index);
+        let mut deferred = Vec::new();
+        self.sample_value(index, tick, local_time, due, changes, &mut deferred);
+        if due && !self.window.is_null() && !self.measures[index].on_update.is_empty() {
+            deferred.push(self.measures[index].on_update.clone());
+        }
+        for action in deferred {
+            let child = self.apply_actions(&action, tick);
+            changes.drawing_changed |= child.drawing_changed;
+            changes.opacity = child.opacity.or(changes.opacity);
+            changes.effects.extend(child.effects);
+        }
+        self.updating_measures.pop();
+    }
+
+    fn sample_value(
+        &mut self,
+        index: usize,
+        tick: u64,
+        local_time: &SYSTEMTIME,
+        due: bool,
+        changes: &mut SkinChanges,
+        deferred: &mut Vec<String>,
+    ) {
+        if let Some(pieces) = &self.measures[index].dynamic_string
+            && due
+        {
+            write_pieces(&mut self.binding_buffer, pieces, &self.measures, tick, 5);
+            if let MeasureKind::Text(value) = &mut self.measures[index].kind {
+                std::mem::swap(value, &mut self.binding_buffer);
+            }
+        }
+        let measure = &self.measures[index];
+        if let MeasureKind::Script(lua) = &measure.kind {
+            if !self.window.is_null() && (lua.needs_init() || due) {
+                let values = script::snapshot(&self.measures, tick);
+                let MeasureKind::Script(lua) = &mut self.measures[index].kind else {
+                    unreachable!()
+                };
+                match lua.sample(&self.variables, values, due) {
+                    Ok(pending) => self.apply_script_commands(pending, tick, changes),
+                    Err(error) => {
+                        self.script_error = Some(error);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        if let MeasureKind::Calculated { expression, .. } = &measure.kind {
+            // Tick zero prepares the layout. Advancing state here would run
+            // a self-referencing Calc twice before the first visible frame.
+            if tick > 0 && due {
+                let value = expression.value(tick as f64, &|index, bracketed| {
+                    let source = &self.measures[index];
+                    if bracketed {
+                        let mut text = String::new();
+                        source.write_text(&mut text, tick, 5);
+                        formula::number(&text).unwrap_or_else(|_| formula::text_number(&text))
+                    } else {
+                        source.number(tick)
+                    }
+                });
+                if let MeasureKind::Calculated {
+                    value: previous, ..
+                } = &mut self.measures[index].kind
+                    && value.is_finite()
+                {
+                    *previous = value;
+                }
+            }
+            return;
+        }
+        let override_time = if let MeasureKind::Time {
+            source: Some(source),
+            ..
+        } = &self.measures[index].kind
+        {
+            let count = self.measures.len();
+            let seconds = source.value(tick as f64, &|id, _| {
+                if id >= count {
+                    match &self.measures[id - count].kind {
+                        MeasureKind::Time { seconds, .. } => *seconds,
+                        _ => self.measures[id - count].number(tick),
+                    }
+                } else {
+                    self.measures[id].number(tick)
+                }
+            });
+            clock::from_seconds(seconds)
+        } else {
+            None
+        };
+        let measure = &mut self.measures[index];
+        if let MeasureKind::WebParser(web) = &mut measure.kind
+            && let Some(action) = web.poll()
+            && !action.is_empty()
+        {
+            deferred.push(action);
+        }
+        if due {
+            match &mut measure.kind {
+                MeasureKind::Time {
+                    format,
+                    value,
+                    numeric,
+                    seconds,
+                    ..
+                } => {
+                    let local_time = override_time.as_ref().unwrap_or(local_time);
+                    *seconds = clock::seconds_since_1601(local_time);
+                    *value = format.render(local_time).unwrap_or_default();
+                    *numeric = if format.explicit {
+                        formula::text_number(value)
+                    } else {
+                        *seconds
+                    };
+                }
+                MeasureKind::Plugin {
+                    instance: Some(plugin),
+                    value,
+                    text,
+                    ..
+                } => (*value, *text) = plugin.update(),
+                MeasureKind::WebParser(web) => web.start(tick, self.window),
+                MeasureKind::Native(native) if !self.window.is_null() => {
+                    if let Some(max) = native.sample() {
+                        measure.max = max;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn update(&mut self, tick: u64, local_time: &SYSTEMTIME) -> SkinChanges {
         let mut changes = SkinChanges::default();
         let mut commands = Vec::new();
-        for measure in &mut self.measures {
-            if let MeasureKind::WebParser(web) = &mut measure.kind
-                && let Some(action) = web.poll()
-                && !action.is_empty()
-            {
-                commands.push(action);
-            }
-            if measure.due(tick) {
-                match &mut measure.kind {
-                    MeasureKind::Time { format, value } => {
-                        *value = clock::format_clock(format, local_time).unwrap_or_default()
-                    }
-                    MeasureKind::Plugin {
-                        instance: Some(plugin),
-                        value,
-                        text,
-                        ..
-                    } => (*value, *text) = plugin.update(),
-                    MeasureKind::WebParser(web) => web.start(tick, self.window),
-                    _ => {}
-                }
+        for index in 0..self.measures.len() {
+            self.sample_one(index, tick, local_time, false, &mut changes);
+            if self.script_error.is_some() {
+                return changes;
             }
         }
+        self.rebuild_script_meters(tick, &mut changes);
         self.read_web_references();
+        self.conditions.update(&self.measures, tick, &mut commands);
         for measure in &mut self.measures {
             if let Some(action) = measure.condition_action(tick) {
                 commands.push(action);
@@ -1150,6 +1834,26 @@ fn menu_entries(options: &Options) -> Vec<MenuEntry> {
         .collect()
 }
 
+fn styled_meter_options<'a>(
+    section: &str,
+    raw: &Options,
+    variables: &Options,
+    style: impl Fn(&str) -> Option<&'a Options>,
+) -> Options {
+    let options = expand_options(raw, variables);
+    let mut styled = Options::new();
+    for name in option(&options, "meterstyle", "").split('|') {
+        if let Some(options) = style(&name.trim().to_ascii_lowercase()) {
+            styled.extend(expand_options(options, variables));
+        }
+    }
+    styled.extend(options);
+    for value in styled.values_mut() {
+        *value = replace_current_section(value, section);
+    }
+    styled
+}
+
 fn replace_current_section(value: &str, section: &str) -> String {
     if let Some(index) = value.to_ascii_lowercase().find("#currentsection#") {
         let (before, token) = value.split_at(index);
@@ -1165,18 +1869,89 @@ pub(crate) fn bar_extent(length: i32, fraction: f64) -> i32 {
     (f64::from(length) * fraction).round() as i32
 }
 
+#[derive(Clone, Copy)]
+struct NumberFormat {
+    decimals: usize,
+    scale: f64,
+    percent: bool,
+    base: Option<f64>,
+    force_kilo: bool,
+}
+
+impl From<usize> for NumberFormat {
+    fn from(decimals: usize) -> Self {
+        Self {
+            decimals,
+            scale: 1.0,
+            percent: false,
+            base: None,
+            force_kilo: false,
+        }
+    }
+}
+
+impl NumberFormat {
+    fn parse(options: &Options) -> Result<Self, String> {
+        let scale = option(options, "scale", "1");
+        let autoscale = option(options, "autoscale", "0");
+        let force_kilo = autoscale.ends_with(['k', 'K']);
+        let base = match autoscale.trim_end_matches(['k', 'K']) {
+            "" | "0" => None,
+            "1" => Some(1024.0),
+            "2" => Some(1000.0),
+            mode => return Err(format!("unsupported AutoScale={mode}")),
+        };
+        let percent = integer_option(options, "percentual", 0)? != 0;
+        let default_decimals = i32::from(scale.contains('.') || (base.is_some() && !percent));
+        let precision = integer_option(options, "numofdecimals", -1)?;
+        let decimals = if precision < 0 {
+            default_decimals
+        } else {
+            precision.clamp(0, 12)
+        } as usize;
+        Ok(Self {
+            decimals,
+            scale: parse_number(scale)?,
+            percent,
+            base,
+            force_kilo,
+        })
+    }
+
+    fn write(&self, output: &mut String, measure: &Measure, tick: u64) {
+        let mut value = measure.number(tick);
+        let mut suffix = "";
+        if self.percent {
+            value = measure.fraction(tick) * 100.0;
+        } else if let Some(base) = self.base {
+            suffix = " ";
+            for unit in [" k", " M", " G", " T"] {
+                if value < base && !(self.force_kilo && unit == " k") {
+                    break;
+                }
+                value /= base;
+                suffix = unit;
+            }
+        } else {
+            value /= self.scale;
+        }
+        let _ = write!(output, "{:.*}{suffix}", self.decimals, value);
+    }
+}
+
 fn write_pieces(
     text: &mut String,
     pieces: &[TextPiece],
     measures: &[Measure],
     tick: u64,
-    decimals: usize,
+    format: impl Into<NumberFormat>,
 ) {
+    let format = format.into();
     text.clear();
     for piece in pieces {
         match piece {
             TextPiece::Literal(literal) => text.push_str(literal),
-            TextPiece::Measure(index) => measures[*index].write_text(text, tick, decimals),
+            TextPiece::Measure(index) => measures[*index].write_text(text, tick, format),
         }
     }
 }
@@ -1216,7 +1991,6 @@ impl Measure {
         }
         let action = self.action.as_ref()?;
         let passes = match &action.predicate {
-            MeasurePredicate::Below(threshold) => self.number(tick) < *threshold,
             MeasurePredicate::Matches(regex) => {
                 let mut value = String::new();
                 self.write_text(&mut value, tick, 0);
@@ -1243,9 +2017,15 @@ impl Measure {
     fn number(&self, tick: u64) -> f64 {
         let value = match self.kind {
             MeasureKind::Number(value) => value,
+            MeasureKind::Script(ref lua) => lua.number,
             MeasureKind::Counter => tick as f64,
+            MeasureKind::Time { numeric, .. } => numeric,
+            MeasureKind::Calculated { value, .. } => value,
+            MeasureKind::Text(ref text) => formula::text_number(text),
+            MeasureKind::WebParser(ref web) => formula::text_number(web.value()),
             MeasureKind::Plugin { value, .. } => value,
             MeasureKind::SystemVersion(_, value) => value,
+            MeasureKind::Native(ref native) => native.value,
             _ => 0.0,
         };
         if self.invert {
@@ -1262,7 +2042,7 @@ impl Measure {
         ((self.number(tick) - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
     }
 
-    fn write_text(&self, output: &mut String, tick: u64, decimals: usize) {
+    fn write_text(&self, output: &mut String, tick: u64, format: impl Into<NumberFormat>) {
         let start = output.len();
         match &self.kind {
             MeasureKind::Text(text)
@@ -1271,13 +2051,29 @@ impl Measure {
                 text: Some(text), ..
             } => output.push_str(text),
             MeasureKind::SystemVersion(text, _) => output.push_str(text),
+            MeasureKind::Script(lua) if lua.text.is_some() => {
+                output.push_str(lua.text.as_deref().unwrap_or_default())
+            }
             MeasureKind::WebParser(web) => output.push_str(web.value()),
+            MeasureKind::Native(native) if native.text.is_some() => {
+                output.push_str(native.text.as_deref().unwrap_or_default());
+            }
             _ => {
-                let _ = write!(output, "{:.*}", decimals, self.number(tick));
+                format.into().write(output, self, tick);
             }
         }
-        for (from, to) in &self.substitutions {
+        for substitution in &self.substitutions {
             let value = &output[start..];
+            let Substitution::Literal(from, to) = substitution else {
+                if let Substitution::Pattern(pattern, replacement) = substitution
+                    && let Ok(std::borrow::Cow::Owned(replaced)) =
+                        pattern.try_replacen(value, 0, replacement.as_str())
+                {
+                    output.truncate(start);
+                    output.push_str(&replaced);
+                }
+                continue;
+            };
             if from.is_empty() {
                 if value.is_empty() {
                     output.push_str(to);
@@ -1325,7 +2121,19 @@ fn option<'a>(options: &'a Options, key: &str, default: &'a str) -> &'a str {
 fn expand_options(options: &Options, variables: &Options) -> Options {
     options
         .iter()
-        .map(|(key, value)| (key.clone(), expand_variables(value, variables, 0)))
+        .map(|(key, value)| {
+            let dynamic_mouse = ((key.ends_with("action") && key.contains("mouse"))
+                || key == "buttoncommand")
+                && option(options, "dynamicvariables", "0") == "1";
+            (
+                key.clone(),
+                if dynamic_mouse {
+                    value.clone()
+                } else {
+                    expand_variables(value, variables, 0)
+                },
+            )
+        })
         .collect()
 }
 
@@ -1391,30 +2199,105 @@ pub(crate) fn parse_number(value: &str) -> Result<f64, String> {
     formula::number(value)
 }
 
-fn parse_measure(name: &str, options: &Options) -> Result<Measure, String> {
+fn option_number(value: &str, default: f64) -> Result<f64, String> {
+    if value.matches('#').count() >= 2 {
+        // ConfigParser falls back to the option default for an invalid formula.
+        // Non-formula options use the numeric prefix, even when it is empty.
+        Ok(if value.trim_start().starts_with('(') {
+            default
+        } else {
+            formula::text_number(value)
+        })
+    } else {
+        parse_number(value)
+    }
+}
+
+fn parse_measure(
+    name: &str,
+    options: &Options,
+    names: &HashMap<String, usize>,
+    folder: &Path,
+) -> Result<Measure, String> {
     let divider = integer_option(options, "updatedivider", 1)?;
-    let kind = match option(options, "measure", "").to_ascii_lowercase().as_str() {
+    let mut measure_type = option(options, "measure", "").to_ascii_lowercase();
+    let mut dll = option(options, "plugin", "");
+    if measure_type == "plugin" {
+        if let Some((directory, filename)) = dll.split_once(['\\', '/'])
+            && directory.eq_ignore_ascii_case("Plugins")
+        {
+            dll = filename;
+        }
+        let stem = Path::new(dll)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if dll
+            == Path::new(dll)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+            && Path::new(dll)
+                .extension()
+                .is_none_or(|s| s.eq_ignore_ascii_case("dll"))
+            && (matches!(stem.as_str(), "webparser" | "mediakey" | "recyclemanager")
+                || (stem == "sysinfo"
+                    && matches!(
+                        option(options, "sysinfotype", "")
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "os_version" | "user_name"
+                    )))
+        {
+            measure_type = stem;
+        }
+    }
+    let kind = match measure_type.as_str() {
+        "script" => MeasureKind::Script(Box::new(script::Script::new(name, folder, options)?)),
         "calc" => {
             let formula = option(options, "formula", "0");
-            if formula.eq_ignore_ascii_case("counter") {
-                MeasureKind::Counter
+            let expression = if formula.matches('#').count() >= 2 {
+                formula::Expression::Literal(0.0)
             } else {
-                MeasureKind::Number(parse_number(formula)?)
+                formula::Expression::parse(formula, names)?
+            };
+            match expression {
+                formula::Expression::Literal(value) if value.is_finite() => {
+                    MeasureKind::Number(value)
+                }
+                formula::Expression::Literal(_) => {
+                    return Err(format!("non-finite Calc result for {formula:?}"));
+                }
+                formula::Expression::Counter if divider == 1 => MeasureKind::Counter,
+                expression => MeasureKind::Calculated {
+                    expression: Box::new(expression),
+                    value: 0.0,
+                },
             }
         }
         "time" => {
-            let format = option(options, "format", "%H:%M:%S").to_owned();
-            let value = clock::format_clock(&format, &clock::local())?;
-            MeasureKind::Time { format, value }
+            let format = clock::Format::new(
+                option(options, "format", ""),
+                option(options, "formatlocale", ""),
+            );
+            let value = format.render(&clock::local())?;
+            MeasureKind::Time {
+                format,
+                value,
+                numeric: 0.0,
+                seconds: 0.0,
+                source: clock::timestamp_formula(options.get("timestamp"), names)?,
+            }
         }
         // MediaKey sends commands on ExecuteBang. Its sampled numeric value is zero.
         "mediakey" => MeasureKind::MediaKey,
         "plugin" => MeasureKind::Plugin {
-            name: options
-                .get("plugin")
-                .filter(|name| !name.is_empty())
-                .ok_or("Plugin name is empty")?
-                .clone(),
+            name: if dll.is_empty() {
+                return Err("Plugin name is empty".into());
+            } else {
+                dll.to_owned()
+            },
             instance: None,
             value: 0.0,
             text: None,
@@ -1423,6 +2306,22 @@ fn parse_measure(name: &str, options: &Options) -> Result<Measure, String> {
         "sysinfo" if option(options, "sysinfotype", "").eq_ignore_ascii_case("os_version") => {
             let (text, number) = windows_version()?;
             MeasureKind::SystemVersion(text, number)
+        }
+        "sysinfo" if option(options, "sysinfotype", "").eq_ignore_ascii_case("user_name") => {
+            let mut buffer = [0_u16; 257];
+            let mut length = buffer.len() as u32;
+            if unsafe {
+                windows_sys::Win32::System::WindowsProgramming::GetUserNameW(
+                    buffer.as_mut_ptr(),
+                    &mut length,
+                )
+            } == 0
+            {
+                return Err(format!("GetUserNameW: {}", std::io::Error::last_os_error()));
+            }
+            MeasureKind::Text(String::from_utf16_lossy(
+                &buffer[..length.saturating_sub(1) as usize],
+            ))
         }
         "webparser" => {
             let rate = u64::from(integer_option(options, "updaterate", 600)?.max(1) as u32)
@@ -1437,7 +2336,7 @@ fn parse_measure(name: &str, options: &Options) -> Result<Measure, String> {
                 option(options, "finishaction", ""),
             )?))
         }
-        kind => return Err(format!("unsupported Measure={kind}")),
+        kind => MeasureKind::Native(Box::new(native::NativeMeasure::parse(kind, options)?)),
     };
     let min = parse_number(option(options, "minvalue", "0"))?;
     let max = options
@@ -1447,6 +2346,8 @@ fn parse_measure(name: &str, options: &Options) -> Result<Measure, String> {
         .transpose()?;
     Ok(Measure {
         name: name.to_owned(),
+        groups: groups(options, "group"),
+        on_update: option(options, "onupdateaction", "").into(),
         kind,
         min,
         max: max.unwrap_or(1.0),
@@ -1454,12 +2355,26 @@ fn parse_measure(name: &str, options: &Options) -> Result<Measure, String> {
         invert: option(options, "invertmeasure", "0") == "1",
         disabled: option(options, "disabled", "0") == "1",
         divider,
-        substitutions: parse_substitutions(option(options, "substitute", "")),
+        substitutions: parse_substitutions(
+            option(options, "substitute", ""),
+            option(options, "regexpsubstitute", "0") == "1",
+        )?,
+        dynamic_string: if measure_type == "string"
+            && option(options, "dynamicvariables", "0") == "1"
+        {
+            let pieces = compile_text_mode(option(options, "string", ""), options, names, true)?;
+            pieces
+                .iter()
+                .any(|p| matches!(p, TextPiece::Measure(_)))
+                .then_some(pieces)
+        } else {
+            None
+        },
         action: parse_measure_action(name, options)?,
     })
 }
 
-fn parse_measure_action(name: &str, options: &Options) -> Result<Option<MeasureAction>, String> {
+fn parse_measure_action(_name: &str, options: &Options) -> Result<Option<MeasureAction>, String> {
     if let Some(pattern) = options.get("ifmatch") {
         let predicate = MeasurePredicate::Matches(
             regex::Regex::new(pattern).map_err(|err| format!("invalid IfMatch regex: {err}"))?,
@@ -1471,21 +2386,6 @@ fn parse_measure_action(name: &str, options: &Options) -> Result<Option<MeasureA
             previous: None,
         }));
     }
-    if let Some(condition) = options.get("ifcondition")
-        && let Some((left, right)) = condition.split_once('<')
-        && left
-            .trim()
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-            .is_some_and(|reference| reference.eq_ignore_ascii_case(name))
-    {
-        return Ok(Some(MeasureAction {
-            predicate: MeasurePredicate::Below(parse_number(right.trim())?),
-            positive: option(options, "iftrueaction", "").to_owned(),
-            negative: option(options, "iffalseaction", "").to_owned(),
-            previous: None,
-        }));
-    }
     Ok(None)
 }
 
@@ -1493,7 +2393,12 @@ fn configured_plugin_max(explicit: Option<f64>, reported: f64) -> f64 {
     explicit.unwrap_or(if reported == 0.0 { 1.0 } else { reported })
 }
 
-fn parse_substitutions(source: &str) -> Vec<(String, String)> {
+enum Substitution {
+    Literal(String, String),
+    Pattern(Box<fancy_regex::Regex>, String),
+}
+
+fn parse_substitutions(source: &str, regexp: bool) -> Result<Vec<Substitution>, String> {
     let mut pairs = Vec::new();
     let mut start = 0;
     let mut quoted = false;
@@ -1507,6 +2412,32 @@ fn parse_substitutions(source: &str) -> Vec<(String, String)> {
     }
     push_substitution(&mut pairs, &source[start..]);
     pairs
+        .into_iter()
+        .map(|(from, to)| {
+            if !regexp {
+                return Ok(Substitution::Literal(from, to));
+            }
+            let pattern = fancy_regex::Regex::new(if from.is_empty() { "^$" } else { &from })
+                .map_err(|e| format!("RegExpSubstitute: {e}"))?;
+            let mut replacement = String::new();
+            let mut chars = to.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\\' && chars.peek().is_some_and(char::is_ascii_digit) {
+                    replacement.push_str("${");
+                    while chars.peek().is_some_and(char::is_ascii_digit) {
+                        replacement.push(chars.next().unwrap());
+                    }
+                    replacement.push('}');
+                } else {
+                    if c == '$' {
+                        replacement.push('$');
+                    }
+                    replacement.push(c);
+                }
+            }
+            Ok(Substitution::Pattern(Box::new(pattern), replacement))
+        })
+        .collect()
 }
 
 fn push_substitution(pairs: &mut Vec<(String, String)>, pair: &str) {
@@ -1521,32 +2452,49 @@ fn push_substitution(pairs: &mut Vec<(String, String)>, pair: &str) {
 
 fn integer_option(options: &Options, key: &str, default: i32) -> Result<i32, String> {
     options.get(key).map_or(Ok(default), |value| {
-        parse_number(value)
+        option_number(value, f64::from(default))
             .map(|value| value as i32)
             .map_err(|_| format!("invalid {key}={value:?}"))
     })
 }
 
-fn position(value: &str) -> MeterPosition {
-    let number = |value: &str| parse_number(value.trim()).unwrap_or_default() as i32;
-    if let Some(value) = value.strip_suffix('r') {
-        MeterPosition::Relative(number(value))
-    } else if let Some(value) = value.strip_suffix('R') {
-        MeterPosition::After(number(value))
+fn read_position(value: &str, default: Option<i32>) -> Option<MeterPosition> {
+    let value = value.trim();
+    let (offset, build): (&str, fn(i32) -> MeterPosition) =
+        if let Some(value) = value.strip_suffix('r') {
+            (value, MeterPosition::Relative)
+        } else if let Some(value) = value.strip_suffix('R') {
+            (value, MeterPosition::After)
+        } else {
+            (value, MeterPosition::Absolute)
+        };
+    let offset = offset.trim();
+    (if offset.is_empty() {
+        Some(0)
     } else {
-        MeterPosition::Absolute(number(value))
-    }
+        parse_number(offset)
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(|number| number as i32)
+            .or(default)
+    })
+    .map(build)
+}
+
+fn position(value: &str) -> MeterPosition {
+    read_position(value, Some(0)).unwrap_or(MeterPosition::Absolute(0))
 }
 
 fn parse_meter(
     name: &str,
-    options: &Options,
+    options: &mut Options,
     measures: &[Measure],
     names: &HashMap<String, usize>,
     skin: &Path,
     typography: (bool, Option<&Path>),
     warnings: &mut Vec<String>,
 ) -> Result<Meter, String> {
+    let numeric_options = dynamic::prepare(options, names, measures, typography)?;
     let position = [
         position(option(options, "x", "0")),
         position(option(options, "y", "0")),
@@ -1557,7 +2505,21 @@ fn parse_meter(
         .as_str()
     {
         "string" => {
-            let size = parse_number(option(options, "fontsize", "10"))?.clamp(1.0, 512.0);
+            for index in 1.. {
+                let key = if index == 1 {
+                    "measurename".to_owned()
+                } else {
+                    format!("measurename{index}")
+                };
+                let Some(target) = options.get(&key).filter(|v| !v.is_empty()) else {
+                    break;
+                };
+                if !names.contains_key(&target.to_ascii_lowercase()) {
+                    warnings.push(format!("[{name}] {key}={target} does not name a measure"));
+                    break;
+                }
+            }
+            let size = option_number(option(options, "fontsize", "10"), 10.0)?.clamp(1.0, 512.0);
             let style = option(options, "stringstyle", "normal").to_ascii_lowercase();
             let font_weight = match option(options, "fontweight", "400")
                 .to_ascii_lowercase()
@@ -1569,10 +2531,11 @@ fn parse_meter(
             };
             let first = option(options, "measurename", "");
             let template = option(options, "text", if first.is_empty() { "" } else { "%1" });
-            let pieces = compile_text(template, options, names)?;
-            let decimals = integer_option(options, "numofdecimals", 0)?.clamp(0, 12) as usize;
+            let dynamic = option(options, "dynamicvariables", "0") == "1";
+            let pieces = compile_pieces(template, options, names, dynamic, Some(measures))?;
+            let format = NumberFormat::parse(options)?;
             let mut text = String::new();
-            write_pieces(&mut text, &pieces, measures, 1, decimals);
+            write_pieces(&mut text, &pieces, measures, 1, format);
             let face = option(options, "fontface", "Segoe UI");
             let bold = style.contains("bold") || font_weight >= 600;
             let italic = style.contains("italic");
@@ -1589,14 +2552,8 @@ fn parse_meter(
                 .unwrap_or_else(|| crate::desktop::text_extent(&text, size, face, bold, italic));
             let width = integer_option(options, "w", natural_width)?;
             let height = integer_option(options, "h", natural_height)?;
-            let align = match option(options, "stringalign", "left")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "center" => TextAlign::Center,
-                "right" => TextAlign::Right,
-                _ => TextAlign::Left,
-            };
+            let align =
+                TextAlign::parse(option(options, "stringalign", "")).unwrap_or(TextAlign::Left);
             let kind = MeterKind::Text {
                 text,
                 size,
@@ -1620,13 +2577,70 @@ fn parse_meter(
             {
                 Binding::Text {
                     pieces,
-                    decimals,
+                    format,
                     inline_rules,
                 }
             } else {
                 Binding::Static
             };
             (width, height, kind, binding)
+        }
+        "histogram" => (
+            integer_option(options, "w", 0)?,
+            integer_option(options, "h", 0)?,
+            MeterKind::Histogram {
+                graph: histogram::Histogram::parse(options, names)?,
+                background,
+            },
+            Binding::Static,
+        ),
+        "roundline" => {
+            let number =
+                |name, default| parse_number(option(options, name, default)).map(|n| n as f32);
+            let flag = |name, default| integer_option(options, name, default).map(|v| v != 0);
+            let line = crate::shape::RoundLine {
+                width: number("linewidth", "1")?,
+                length: number("linelength", "20")?,
+                start: number("linestart", "-1")?,
+                angle: number("startangle", "0")?,
+                sweep: number("rotationangle", "6.2832")?,
+                length_shift: if flag("controllength", 0)? {
+                    number("lengthshift", "0")?
+                } else {
+                    0.0
+                },
+                start_shift: if flag("controlstart", 0)? {
+                    number("startshift", "0")?
+                } else {
+                    0.0
+                },
+                control_angle: flag("controlangle", 1)?,
+                solid: flag("solid", 0)?,
+                antialias: flag("antialias", 0)?,
+                color: color_option(options, "linecolor", [0, 0, 0, 255])?,
+            };
+            let remainder = integer_option(
+                options,
+                "valueremainder",
+                integer_option(options, "valuereminder", 0)?,
+            )?
+            .max(0) as u32;
+            let binding = names
+                .get(&option(options, "measurename", "").to_ascii_lowercase())
+                .map_or(Binding::Static, |&measure| Binding::RoundLine {
+                    measure,
+                    remainder,
+                });
+            (
+                integer_option(options, "w", 0)?,
+                integer_option(options, "h", 0)?,
+                MeterKind::RoundLine {
+                    line,
+                    fraction: 1.0,
+                    background,
+                },
+                binding,
+            )
         }
         "bar" => {
             if options.contains_key("barimage") {
@@ -1649,7 +2663,7 @@ fn parse_meter(
             )
         }
         "shape" => {
-            let (rectangle, radius, fill, stroke) = read_rectangle(options)?;
+            let (rectangle, outline, fill, stroke) = read_shape(options)?;
             let stroke_padding = stroke
                 .as_ref()
                 .map_or(0, |(_, width)| (width / 2.0).ceil() as i32);
@@ -1663,7 +2677,7 @@ fn parse_meter(
             let height = integer_option(options, "h", bottom.max(0))?;
             let kind = MeterKind::Shape {
                 rectangle,
-                radius,
+                outline,
                 fill,
                 stroke,
             };
@@ -1678,8 +2692,9 @@ fn parse_meter(
                 Binding::Static,
             )
         }
-        "image" | "button" => {
+        "image" | "button" | "rotator" => {
             let button = option(options, "meter", "").eq_ignore_ascii_case("button");
+            let rotator = option(options, "meter", "").eq_ignore_ascii_case("rotator");
             let folder = skin.parent().unwrap_or_else(|| Path::new(".")).join(option(
                 options,
                 "imagepath",
@@ -1722,6 +2737,27 @@ fn parse_meter(
                 tint,
                 background,
                 frame,
+                rotation: if rotator {
+                    Some(Rotation {
+                        measure: measure_index(names, option(options, "measurename", ""))?,
+                        remainder: integer_option(
+                            options,
+                            "valueremainder",
+                            integer_option(options, "valuereminder", 0)?,
+                        )?,
+                        start: parse_number(option(options, "startangle", "0"))?,
+                        sweep: options
+                            .get("rotationangle")
+                            .map_or(Ok(std::f64::consts::TAU), |v| parse_number(v))?,
+                        pivot: [
+                            parse_number(option(options, "offsetx", "0"))? as f32,
+                            parse_number(option(options, "offsety", "0"))? as f32,
+                        ],
+                        angle: 0.0,
+                    })
+                } else {
+                    None
+                },
                 effects: ImageEffects {
                     greyscale: option(options, "greyscale", "0") == "1",
                     flip_x: matches!(flip.as_str(), "horizontal" | "both"),
@@ -1738,9 +2774,9 @@ fn parse_meter(
                     stamp: None,
                 }
             };
-            let mut width = integer_option(options, "w", image_width)?;
-            let mut height = integer_option(options, "h", image_height)?;
-            if image_width > 0 && image_height > 0 {
+            let mut width = integer_option(options, "w", if rotator { 0 } else { image_width })?;
+            let mut height = integer_option(options, "h", if rotator { 0 } else { image_height })?;
+            if !rotator && image_width > 0 && image_height > 0 {
                 if options.contains_key("w") && !options.contains_key("h") {
                     height = (f64::from(width) * f64::from(image_height) / f64::from(image_width))
                         .round() as i32;
@@ -1757,8 +2793,7 @@ fn parse_meter(
         return Err("meter requires positive dimensions".into());
     }
     let hidden = option(options, "hidden", "0");
-    let dynamic_hidden = if hidden.contains('[') && option(options, "dynamicvariables", "0") == "1"
-    {
+    let hidden_pieces = if hidden.contains('[') {
         let pieces = compile_text_mode(hidden, options, names, true)?;
         pieces
             .iter()
@@ -1767,7 +2802,7 @@ fn parse_meter(
     } else {
         None
     };
-    let visible = if let Some(pieces) = &dynamic_hidden {
+    let visible = if let Some(pieces) = &hidden_pieces {
         let mut value = String::new();
         write_pieces(&mut value, pieces, measures, 0, 10);
         !meter_hidden(&value)
@@ -1776,6 +2811,7 @@ fn parse_meter(
     };
     Ok(Meter {
         name: name.to_owned(),
+        groups: groups(options, "group"),
         x: 0,
         y: 0,
         position,
@@ -1783,7 +2819,8 @@ fn parse_meter(
         height,
         kind,
         visible,
-        hidden: dynamic_hidden,
+        hidden: hidden_pieces.filter(|_| option(options, "dynamicvariables", "0") == "1"),
+        numeric_options,
         container: options
             .get("container")
             .filter(|name| !name.is_empty())
@@ -1894,6 +2931,16 @@ fn compile_text_mode(
     measures: &HashMap<String, usize>,
     dynamic: bool,
 ) -> Result<Vec<TextPiece>, String> {
+    compile_pieces(template, options, measures, dynamic, None)
+}
+
+fn compile_pieces(
+    template: &str,
+    options: &Options,
+    measures: &HashMap<String, usize>,
+    dynamic: bool,
+    initial: Option<&[Measure]>,
+) -> Result<Vec<TextPiece>, String> {
     let mut pieces = Vec::new();
     let mut remaining = template;
     let mut literal = String::new();
@@ -1910,8 +2957,8 @@ fn compile_text_mode(
             options
                 .get(&key)
                 .map(|name| (name.as_str(), &after[digits..]))
-                .filter(|_| digits > 0)
-        } else if character == '[' && dynamic {
+                .filter(|(name, _)| digits > 0 && measures.contains_key(&name.to_ascii_lowercase()))
+        } else if character == '[' && (dynamic || initial.is_some()) {
             after
                 .split_once(']')
                 .filter(|(name, _)| measures.contains_key(&name.to_ascii_lowercase()))
@@ -1919,6 +2966,14 @@ fn compile_text_mode(
             None
         };
         if let Some((name, rest)) = token {
+            if character == '['
+                && !dynamic
+                && let Some(values) = initial
+            {
+                values[measure_index(measures, name)?].write_text(&mut literal, 0, 5);
+                remaining = rest;
+                continue;
+            }
             if !literal.is_empty() {
                 pieces.push(TextPiece::Literal(std::mem::take(&mut literal)));
             }
@@ -1935,26 +2990,33 @@ fn compile_text_mode(
     Ok(pieces)
 }
 
-type Rectangle = ([i32; 4], f32, Paint, Option<(Paint, f32)>);
+type ShapeOptions = ([i32; 4], crate::shape::Outline, Paint, Option<(Paint, f32)>);
 
-fn read_rectangle(options: &Options) -> Result<Rectangle, String> {
+fn read_shape(options: &Options) -> Result<ShapeOptions, String> {
     let mut parts = option(options, "shape", "").split('|').map(str::trim);
     let rectangle = parts.next().unwrap_or_default();
     let Some((kind, coordinates)) = rectangle.split_once(char::is_whitespace) else {
         return Err("expected Shape=Rectangle X,Y,W,H".into());
     };
-    if !kind.eq_ignore_ascii_case("rectangle") {
-        return Err(format!("unsupported Shape={kind}"));
-    }
     let coordinates: Vec<f64> = coordinates
         .split(',')
         .map(|value| parse_number(value.trim()))
         .collect::<Result<_, _>>()?;
-    if !(4..=6).contains(&coordinates.len()) {
-        return Err("expected four rectangle coordinates and optional corner radius".into());
-    }
-    let rectangle = std::array::from_fn(|index| coordinates[index].round() as i32);
-    let radius = coordinates.get(4).copied().unwrap_or(0.0) as f32;
+    let (geometry, outline) = match (kind.to_ascii_lowercase().as_str(), coordinates.as_slice()) {
+        ("rectangle", [x, y, w, h, rest @ ..]) if rest.len() <= 2 => (
+            [*x, *y, *w, *h],
+            crate::shape::Outline::Rectangle(rest.first().copied().unwrap_or(0.0) as f32),
+        ),
+        ("ellipse", [cx, cy, rx, rest @ ..]) if rest.len() <= 1 => {
+            let ry = rest.first().unwrap_or(rx);
+            (
+                [cx - rx, cy - ry, 2.0 * rx, 2.0 * ry],
+                crate::shape::Outline::Ellipse,
+            )
+        }
+        _ => return Err(format!("unsupported Shape={rectangle}")),
+    };
+    let rectangle = geometry.map(|n| n.round() as i32);
     let mut fill = Paint::Solid([255, 255, 255, 255]);
     let mut stroke = Paint::Solid([0, 0, 0, 255]);
     let mut stroke_width = 0.0;
@@ -1985,7 +3047,7 @@ fn read_rectangle(options: &Options) -> Result<Rectangle, String> {
     }
     Ok((
         rectangle,
-        radius,
+        outline,
         fill,
         (stroke_width > 0.0).then_some((stroke, stroke_width)),
     ))
@@ -2017,6 +3079,144 @@ fn read_gradient(options: &Options, name: &str) -> Result<Paint, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn configuration_aliases_preserve_variants_and_component_boundaries() {
+        let mut skin = Skin::from_ini(
+            "[Variables]\nSuite=Current\n[ConfigAliases]\n\
+             Old\\Dates=#Suite#\\Dates\nOld\\Gallery\\Main.ini=#Suite#\\Gallery\\Gallery.ini\n\
+             [Box]\nMeter=Image\nW=8\nH=8\n",
+        )
+        .unwrap();
+        assert_eq!(
+            skin.config_target("OLD/Dates/Extra/Config", Some("Config.ini")),
+            (
+                "Current\\Dates\\Extra\\Config".into(),
+                Some("Config.ini".into())
+            )
+        );
+        assert_eq!(
+            skin.config_target("Old\\Gallery", Some("MAIN.INI")),
+            ("Current\\Gallery".into(), Some("Gallery.ini".into()))
+        );
+        assert_eq!(
+            skin.config_target("Old\\Dates2", None),
+            ("Old\\Dates2".into(), None)
+        );
+        assert!(matches!(
+            skin.apply_actions("[!ToggleConfig \"Old\\Dates\\Extra\" \"Day.ini\"]", 0)
+                .effects
+                .as_slice(),
+            [SkinEffect::Activate { toggle: true, .. }]
+        ));
+    }
+
+    #[test]
+    fn delayed_commands_keep_order_and_resume_against_current_variables() {
+        let mut skin = Skin::from_ini("[Box]\nMeter=Image\nW=8\nH=8\n").unwrap();
+        let mut first = skin.apply_actions(
+            "[!HideMeter Box][!Delay (6*7)][!ShowMeter Box][!Delay 15][!ActivateConfig Target \"#Variant#\"]", 1);
+        assert!(!skin.meters[0].visible);
+        let Some(SkinEffect::Delay(42, tail)) = first.effects.pop() else {
+            panic!("missing first delay")
+        };
+        assert!(first.effects.is_empty());
+        let mut second = skin.resume_actions(tail, 2);
+        assert!(skin.meters[0].visible);
+        let Some(SkinEffect::Delay(15, tail)) = second.effects.pop() else {
+            panic!("missing second delay")
+        };
+        assert!(second.effects.is_empty());
+        skin.apply_actions("!SetVariable Variant B.ini", 3);
+        let final_step = skin.resume_actions(tail, 4);
+        assert!(matches!(final_step.effects.as_slice(),
+            [SkinEffect::Activate { config, file: Some(path), toggle: false }] if config=="Target" && path=="B.ini"));
+    }
+
+    #[test]
+    fn updates_numbered_conditions_and_dynamic_calc_after_setting_a_variable() {
+        let mut skin = Skin::from_ini(
+            "[Variables]\nPage=1\n\
+            [PageValue]\nMeasure=Calc\nFormula=#Page#\nDynamicVariables=1\n\
+            IfCondition=#Page#=1\nIfTrueAction=[!HideMeterGroup Pages][!ShowMeter First]\n\
+            IfCondition2=#Page#=2\nIfTrueAction2=[!HideMeterGroup Pages][!ShowMeter Second]\n\
+            [First]\nMeter=String\nText=a\nGroup=Pages\n\
+            [Second]\nMeter=String\nText=b\nGroup=Pages",
+        )
+        .unwrap();
+        skin.update(1, &clock::local());
+        assert!(skin.meters[0].visible && !skin.meters[1].visible);
+        skin.apply_actions("[!SetVariable Page \"(#Page#+1)\"]", 1);
+        skin.update(2, &clock::local());
+        assert_eq!(skin.measures[0].number(2), 2.0);
+        assert!(!skin.meters[0].visible && skin.meters[1].visible);
+    }
+
+    #[test]
+    fn a_pending_web_lookup_cannot_erase_a_saved_setting() {
+        let mut skin = Skin::from_ini("[Net]\nMeasure=WebParser\nURL=http://127.0.0.1/\nRegExp=(.*)\n\
+            [Child]\nMeasure=WebParser\nURL=[Net]\nStringIndex=1\n[Display]\nMeter=String\nText=ready").unwrap();
+        let changes = skin.apply_actions(
+            "[!WriteKeyValue Variables A [Net]][!WriteKeyValue Variables B [Child]]",
+            1,
+        );
+        assert!(changes.effects.is_empty());
+        let literal = skin.apply_actions("[!WriteKeyValue Variables A reset]", 1);
+        assert!(matches!(
+            literal.effects.as_slice(),
+            [SkinEffect::WriteKey(_)]
+        ));
+    }
+
+    #[test]
+    fn set_option_repositions_aligned_text_and_its_relative_meters() {
+        let mut skin = Skin::from_ini(
+            "[Canvas]\nMeter=Image\nW=200\nH=100\n\
+             [Title]\nMeter=String\nX=20\nY=10\nW=60\nH=16\nText=Title\n\
+             [Badge]\nMeter=Image\nX=2R\nY=2R\nW=10\nH=10\n",
+        )
+        .unwrap();
+        let changes = skin.apply_actions(
+            "[!SetOption Title StringAlign CENTER][!SetOption Title X \"(50 + 30)\"][!SetOption Title Y 24]",
+            0,
+        );
+        assert!(changes.drawing_changed);
+        assert_eq!((skin.meters[1].left(), skin.meters[1].y), (50, 24));
+        assert_eq!((skin.meters[2].x, skin.meters[2].y), (142, 42));
+        assert_eq!((skin.width, skin.height), (200, 100));
+
+        let changes = skin.apply_actions(
+            "[!SetOption Title StringAlign \"#Missing#\"][!SetOption Title X \"(#Missing# * 2)\"]",
+            0,
+        );
+        assert!(!changes.drawing_changed);
+        assert_eq!(skin.meters[1].left(), 50);
+    }
+
+    #[test]
+    fn relative_coordinates_use_the_previous_string_anchor() {
+        let skin = Skin::from_ini(
+            "[Label]\nMeter=String\nStringAlign=Center\nX=100\nW=60\nH=16\nText=Label\n\
+             [Row]\nMeter=Image\nX=2r\nW=10\nH=10\n\
+             [AfterLabel]\nMeter=Image\nX=2R\nW=10\nH=10\n",
+        )
+        .unwrap();
+        assert_eq!(skin.meters[0].left(), 70);
+        assert_eq!(skin.meters[1].x, 102);
+        assert_eq!(skin.meters[2].x, 114);
+    }
+
+    #[test]
+    fn static_text_resolves_named_measure_when_it_reads_options() {
+        let skin = Skin::from_ini(
+            "[Variables]\nLabel=[Month]\n[Month]\nMeasure=String\nString=December\n\
+            [Title]\nMeter=String\nText=#Label# [unknown]",
+        )
+        .unwrap();
+        assert!(
+            matches!(&skin.meters[0].kind, MeterKind::Text{text,..} if text=="December [unknown]")
+        );
+    }
+
     const FIXTURE: &str = "
         [Rainmeter]
         Update=80
@@ -2047,6 +3247,25 @@ mod tests {
         H=5
         BarOrientation=Horizontal
     ";
+
+    #[test]
+    fn calc_updates_references_in_skin_order_and_keeps_self_state_between_updates() {
+        let mut skin = Skin::from_ini(
+            "[FromLater]\nMeasure=Calc\nFormula=Timer+1\n\
+             [Source]\nMeasure=String\nString=05\nSubstitute=\"05\":\"20\"\n\
+             [Timer]\nMeasure=Calc\nFormula=(timer + 1) % 60\n\
+             [Sum]\nMeasure=Calc\nFormula=Timer+[Source]+Source\n\
+             [Screen]\nMeter=String\nMeasureName=Sum\nText=%1",
+        )
+        .unwrap();
+        let now = clock::local();
+        for tick in 1..4 {
+            skin.update(tick, &now);
+            assert_eq!(skin.measures[0].number(tick), tick as f64);
+            assert_eq!(skin.measures[2].number(tick), tick as f64);
+            assert_eq!(skin.measures[3].number(tick), 25.0 + tick as f64);
+        }
+    }
 
     #[test]
     fn contained_meter_uses_mask_anchor_for_mouse_coordinates() {
@@ -2147,7 +3366,7 @@ SolidColor=255,255,255
             ("measure".into(), "Plugin".into()),
             ("plugin".into(), "AudioLevel".into()),
         ]);
-        let mut measure = parse_measure("band", &options).unwrap();
+        let mut measure = parse_measure("band", &options, &HashMap::new(), Path::new(".")).unwrap();
         measure.max = configured_plugin_max(None, 0.0);
         if let MeasureKind::Plugin { value, .. } = &mut measure.kind {
             *value = 0.75;
@@ -2348,8 +3567,8 @@ SolidColor=255,255,255
     }
 
     #[test]
-    fn rejects_an_unknown_measure_instead_of_displaying_a_substitute() {
-        let error = Skin::from_ini("[M]\nMeasure=Script").err().unwrap();
-        assert!(error.contains("unsupported Measure=script"));
+    fn rejects_an_unimplemented_rainmeter_measure() {
+        let error = Skin::from_ini("[M]\nMeasure=WiFiStatus").err().unwrap();
+        assert!(error.contains("unsupported Measure=wifistatus"));
     }
 }

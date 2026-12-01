@@ -1,89 +1,340 @@
+use std::collections::HashMap;
+
+// Measure references are bound once. Reading a preceding measure sees its current update;
+// reading a later measure (or the Calc itself) sees its last completed update.
+pub(super) enum Expression {
+    Literal(f64),
+    Counter,
+    Measure(usize, bool),
+    Unary(fn(f64) -> f64, Box<Expression>),
+    Binary(fn(f64, f64) -> f64, Box<(Expression, Expression)>),
+    Conditional(Box<(Expression, Expression, Expression)>),
+}
+
+impl Expression {
+    pub(super) fn parse(source: &str, measures: &HashMap<String, usize>) -> Result<Self, String> {
+        let mut parser = Parser {
+            input: source.trim(),
+            measures,
+            depth: 0,
+            nodes: 0,
+        };
+        let result = parser.expression(0)?;
+        if !parser.input.trim().is_empty() {
+            return Err(format!("unexpected formula suffix {:?}", parser.input));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn value(&self, counter: f64, measure: &impl Fn(usize, bool) -> f64) -> f64 {
+        match self {
+            Self::Literal(value) => *value,
+            Self::Counter => counter,
+            Self::Measure(index, bracketed) => measure(*index, *bracketed),
+            Self::Unary(op, arg) => op(arg.value(counter, measure)),
+            Self::Binary(op, args) => op(
+                args.0.value(counter, measure),
+                args.1.value(counter, measure),
+            ),
+            Self::Conditional(args) => {
+                if args.0.value(counter, measure) != 0.0 {
+                    args.1.value(counter, measure)
+                } else {
+                    args.2.value(counter, measure)
+                }
+            }
+        }
+    }
+
+    fn unary(op: fn(f64) -> f64, arg: Self) -> Self {
+        match arg {
+            Self::Literal(value) => Self::Literal(op(value)),
+            _ => Self::Unary(op, Box::new(arg)),
+        }
+    }
+
+    fn binary(op: fn(f64, f64) -> f64, left: Self, right: Self) -> Self {
+        match (left, right) {
+            (Self::Literal(a), Self::Literal(b)) => Self::Literal(op(a, b)),
+            args => Self::Binary(op, Box::new(args)),
+        }
+    }
+}
+
 pub(super) fn number(source: &str) -> Result<f64, String> {
     if let Ok(value) = source.parse::<f64>()
         && value.is_finite()
     {
         return Ok(value);
     }
-    let unsupported = || format!("unsupported number or formula {source:?}");
-    let mut input = source.as_bytes();
-    let value = expression(&mut input, 0).ok_or_else(unsupported)?;
-    if !trim(input).is_empty() || !value.is_finite() {
-        return Err(unsupported());
+    match Expression::parse(source, &HashMap::new()) {
+        Ok(Expression::Literal(value)) if value.is_finite() => Ok(value),
+        _ => Err(format!("unsupported number or formula {source:?}")),
     }
-    Ok(value)
 }
 
-fn expression(input: &mut &[u8], priority: u8) -> Option<f64> {
-    let mut value = match take(input) {
-        Some(b'(') => {
-            let value = expression(input, 0)?;
-            (take(input) == Some(b')')).then_some(value)?
+type Binary = fn(f64, f64) -> f64;
+
+// Rainmeter gives comparisons and logical operators the same precedence, and
+// bitwise operators share precedence with exponentiation.
+const OPERATORS: &[(&str, u8, Binary)] = &[
+    ("**", 5, f64::powf),
+    ("&&", 2, |a, b| f64::from(a != 0.0 && b != 0.0)),
+    ("||", 2, |a, b| f64::from(a != 0.0 || b != 0.0)),
+    ("<>", 2, |a, b| f64::from(a != b)),
+    ("<=", 2, |a, b| f64::from(a <= b)),
+    (">=", 2, |a, b| f64::from(a >= b)),
+    ("<<", 5, |a, b| (a as i64).wrapping_shl(b as u32) as f64),
+    (">>", 5, |a, b| (a as i64).wrapping_shr(b as u32) as f64),
+    ("=", 2, |a, b| f64::from(a == b)),
+    ("<", 2, |a, b| f64::from(a < b)),
+    (">", 2, |a, b| f64::from(a > b)),
+    ("+", 3, |a, b| a + b),
+    ("-", 3, |a, b| a - b),
+    ("*", 4, |a, b| a * b),
+    ("/", 4, |a, b| a / b),
+    ("%", 4, |a, b| a % b),
+    ("^", 5, |a, b| (a as i64 ^ b as i64) as f64),
+    ("&", 5, |a, b| (a as i64 & b as i64) as f64),
+    ("|", 5, |a, b| (a as i64 | b as i64) as f64),
+];
+
+struct Parser<'a> {
+    input: &'a str,
+    measures: &'a HashMap<String, usize>,
+    depth: usize,
+    nodes: usize,
+}
+
+impl Parser<'_> {
+    fn take(&mut self, token: &str) -> bool {
+        self.input = self.input.trim_start();
+        if let Some(tail) = self.input.strip_prefix(token) {
+            self.input = tail;
+            true
+        } else {
+            false
         }
-        Some(b'+') => expression(input, 3)?,
-        Some(b'-') => -expression(input, 3)?,
-        Some(byte) if byte.is_ascii_digit() || byte == b'.' => {
-            let mut number = vec![byte];
-            while let Some(&next) = input
-                .first()
-                .filter(|next| next.is_ascii_digit() || **next == b'.')
-            {
-                number.push(next);
-                *input = &input[1..];
+    }
+
+    fn expect(&mut self, token: &str) -> Result<(), String> {
+        self.take(token)
+            .then_some(())
+            .ok_or_else(|| format!("expected {token:?} in formula"))
+    }
+
+    fn expression(&mut self, precedence: u8) -> Result<Expression, String> {
+        self.nodes += 1;
+        if self.depth >= 64 || self.nodes > 512 {
+            return Err("formula exceeds nesting or size limit".into());
+        }
+        self.depth += 1;
+        let mut left = self.atom()?;
+        loop {
+            self.input = self.input.trim_start();
+            let operator = OPERATORS
+                .iter()
+                .find(|(token, _, _)| self.input.starts_with(token));
+            if let Some(&(token, level, op)) = operator {
+                if level <= precedence {
+                    break;
+                }
+                self.input = &self.input[token.len()..];
+                left = Expression::binary(op, left, self.expression(level)?);
+            } else if precedence == 0 && self.take("?") {
+                let yes = self.expression(0)?;
+                self.expect(":")?;
+                let no = self.expression(0)?;
+                left = match left {
+                    Expression::Literal(value) if value != 0.0 => yes,
+                    Expression::Literal(_) => no,
+                    _ => Expression::Conditional(Box::new((left, yes, no))),
+                };
+            } else {
+                break;
             }
-            std::str::from_utf8(&number).ok()?.parse().ok()?
         }
-        _ => return None,
-    };
-    loop {
-        let Some(&operator) = trim(input).first() else {
-            return Some(value);
-        };
-        let level = match operator {
-            b'+' | b'-' => 1,
-            b'*' | b'/' | b'%' => 2,
-            b'^' => 3,
-            _ => return Some(value),
-        };
-        if level <= priority {
-            return Some(value);
+        self.depth -= 1;
+        Ok(left)
+    }
+
+    fn atom(&mut self) -> Result<Expression, String> {
+        if self.take("(") {
+            let value = self.expression(0)?;
+            self.expect(")")?;
+            return Ok(value);
         }
-        take(input);
-        let right = expression(input, level - u8::from(operator == b'^'))?;
-        value = match operator {
-            b'+' => value + right,
-            b'-' => value - right,
-            b'*' => value * right,
-            b'/' => value / right,
-            b'%' => value % right,
-            b'^' => value.powf(right),
-            _ => unreachable!(),
-        };
+        if self.take("-") {
+            return Ok(Expression::unary(|n| -n, self.expression(5)?));
+        }
+        if self.take("+") {
+            return self.expression(5);
+        }
+        if self.take("~") {
+            return Ok(Expression::unary(
+                |n| (!(n as i64)) as f64,
+                self.expression(5)?,
+            ));
+        }
+        if self.take("[") {
+            let (name, rest) = self
+                .input
+                .split_once(']')
+                .ok_or("unterminated measure reference")?;
+            self.input = rest;
+            return self.reference(name, true);
+        }
+        if self
+            .input
+            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        {
+            let end = decimal_prefix(self.input);
+            let (text, rest) = self.input.split_at(end);
+            self.input = rest;
+            return text
+                .parse::<f64>()
+                .map(Expression::Literal)
+                .map_err(|_| format!("invalid number {text:?}"));
+        }
+        let end = self
+            .input
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(self.input.len());
+        if end == 0 {
+            return Err(format!("expected a number or measure at {:?}", self.input));
+        }
+        let (name, rest) = self.input.split_at(end);
+        self.input = rest;
+        if self.take("(") {
+            let a = self.expression(0)?;
+            let lower = name.to_ascii_lowercase();
+            if self.take(",") {
+                let b = self.expression(0)?;
+                self.expect(")")?;
+                let op: Binary = match lower.as_str() {
+                    "min" => f64::min,
+                    "max" => f64::max,
+                    "atan2" => f64::atan2,
+                    "round" => |a, b| {
+                        let scale = 10_f64.powi(b as i32);
+                        (a * scale).round() / scale
+                    },
+                    _ => {
+                        return Err(format!(
+                            "unsupported two-argument formula function {name:?}"
+                        ));
+                    }
+                };
+                return Ok(Expression::binary(op, a, b));
+            }
+            self.expect(")")?;
+            let op: fn(f64) -> f64 = match lower.as_str() {
+                "floor" => f64::floor,
+                "ceil" => f64::ceil,
+                "round" => f64::round,
+                "frac" => f64::fract,
+                "trunc" => f64::trunc,
+                "sqrt" => f64::sqrt,
+                "abs" => f64::abs,
+                "sin" => f64::sin,
+                "cos" => f64::cos,
+                "tan" => f64::tan,
+                "atan" => f64::atan,
+                "acos" => f64::acos,
+                "asin" => f64::asin,
+                "rad" => f64::to_radians,
+                "deg" => f64::to_degrees,
+                "ln" => f64::ln,
+                "exp" => f64::exp,
+                "log" => f64::log10,
+                "neg" => |x| -x,
+                "sgn" => |x| f64::from(x > 0.0) - f64::from(x < 0.0),
+                _ => return Err(format!("unsupported formula function {name:?}")),
+            };
+            return Ok(Expression::unary(op, a));
+        }
+        self.reference(name, false)
+    }
+
+    fn reference(&self, name: &str, bracketed: bool) -> Result<Expression, String> {
+        let key = name.trim().to_ascii_lowercase();
+        if let Some(&idx) = self.measures.get(&key) {
+            return Ok(Expression::Measure(idx, bracketed));
+        }
+        if !bracketed {
+            match key.as_str() {
+                "counter" => return Ok(Expression::Counter),
+                "pi" => return Ok(Expression::Literal(std::f64::consts::PI)),
+                "e" => return Ok(Expression::Literal(std::f64::consts::E)),
+                _ => {}
+            }
+        }
+        Err(format!("unknown measure {name:?} in formula"))
     }
 }
 
-fn take(input: &mut &[u8]) -> Option<u8> {
-    let (first, remaining) = trim(input).split_first()?;
-    *input = remaining;
-    Some(*first)
+fn decimal_prefix(input: &str) -> usize {
+    let b = input.as_bytes();
+    let mut i = 0;
+    if matches!(b.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    while b.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let start = i;
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !b.get(i).is_some_and(u8::is_ascii_digit) {
+            return start;
+        }
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    i
 }
 
-fn trim(input: &[u8]) -> &[u8] {
-    let whitespace = input
-        .iter()
-        .take_while(|byte| byte.is_ascii_whitespace())
-        .count();
-    &input[whitespace..]
+pub(super) fn text_number(input: &str) -> f64 {
+    let text = input.trim_start();
+    text[..decimal_prefix(text)].parse().unwrap_or(0.0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::number;
+    use super::*;
 
     #[test]
     fn computes_position_and_size_types() {
         assert_eq!(number("((1920-(40*1.25))-(0*2))").unwrap(), 1870.0);
         assert_eq!(number("(20.8*1.25)").unwrap(), 26.0);
         assert_eq!(number("-1*0+1").unwrap(), 1.0);
+        assert_eq!(number("(3**3) ^ 1").unwrap(), 26.0);
         assert!(number("3 +").is_err());
+    }
+
+    #[test]
+    fn expressions_follow_rainmeter_precedence_and_reject_unknown_references() {
+        let names = HashMap::from([("hour".to_owned(), 0)]);
+        let expr = Expression::parse(
+            "(Hour>3) && ([Hour]<12) ? 1111 : (Hour<18 ? 2222 : 3333)",
+            &names,
+        )
+        .unwrap();
+        for (hour, expected) in [(5., 1111.), (14., 2222.), (20., 3333.)] {
+            assert_eq!(expr.value(0., &|_, _| hour), expected);
+        }
+        assert!(Expression::parse("missing+1", &names).is_err());
+        assert_eq!(number("ROUND(16*FRAC(SQRT(6.25)))%16").unwrap(), 8.);
+        assert_eq!(number("2**3**2").unwrap(), 64.);
     }
 }

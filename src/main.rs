@@ -17,6 +17,8 @@ mod layered;
 #[cfg(windows)]
 mod managed_memory;
 #[cfg(windows)]
+mod media_session;
+#[cfg(windows)]
 mod plugins;
 #[cfg(windows)]
 mod program_picker;

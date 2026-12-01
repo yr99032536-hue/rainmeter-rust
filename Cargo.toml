@@ -1,6 +1,6 @@
 [package]
 name = "rainmeter-rust"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "GPL-2.0-only"
 publish = false
@@ -10,13 +10,17 @@ members = ["rm-plugin-abi"]
 default-members = [".", "rm-plugin-abi"]
 
 [target.'cfg(windows)'.dependencies]
+mlua = { version = "0.11", features = ["lua51", "vendored"] }
 regex = "1.12"
+fancy-regex = "0.16"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
     "Win32_Media_Audio",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinHttp",
     "Win32_System_Com",
     "Win32_System_Environment",
@@ -24,6 +28,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_Time",
+    "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_Storage_FileSystem",
@@ -31,4 +37,17 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows = { version = "0.58", features = ["Win32_Foundation","Win32_Graphics_Gdi","Win32_Graphics_DirectWrite","Win32_Graphics_Direct2D","Win32_Graphics_Direct2D_Common","Win32_Graphics_Dxgi_Common","Foundation_Numerics"] }
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Foundation_Numerics",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT",
+] }

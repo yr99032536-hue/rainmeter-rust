@@ -93,14 +93,115 @@ pub enum Paint {
     },
 }
 
-pub fn draw(dc: gdi::HDC, bounds: &RECT, radius: f32, fill: &Paint, stroke: Option<(&Paint, f32)>) {
-    let _ = draw_rectangle(dc, bounds, radius, fill, stroke);
+#[derive(Clone, Copy)]
+pub enum Outline {
+    Rectangle(f32),
+    Ellipse,
 }
 
-fn draw_rectangle(
+pub struct RoundLine {
+    pub width: f32,
+    pub length: f32,
+    pub start: f32,
+    pub angle: f32,
+    pub sweep: f32,
+    pub start_shift: f32,
+    pub length_shift: f32,
+    pub control_angle: bool,
+    pub solid: bool,
+    pub antialias: bool,
+    pub color: [u8; 4],
+}
+
+impl RoundLine {
+    pub fn draw(&self, dc: gdi::HDC, bounds: &RECT, value: f32) -> Result<(), String> {
+        let cx = (bounds.left as f32 + bounds.right as f32) * 0.5;
+        let cy = (bounds.top as f32 + bounds.bottom as f32) * 0.5;
+        let start = self.start + self.start_shift * value;
+        let end = self.length + self.length_shift * value;
+        let sweep = self.sweep * if self.control_angle { value } else { 1.0 };
+        let width = if self.solid {
+            (end.max(0.0) - start.max(0.0)).abs()
+        } else {
+            self.width
+        };
+        if self.color[3] == 0 || width <= 0.0 || (self.solid && sweep == 0.0) {
+            return Ok(());
+        }
+        crate::image::start_gdiplus()?;
+        unsafe {
+            let graphics = Graphics(output("GdipCreateFromHDC", |out| {
+                gdip::GdipCreateFromHDC(dc, out)
+            })?);
+            if self.antialias {
+                check(
+                    "GdipSetSmoothingMode",
+                    gdip::GdipSetSmoothingMode(graphics.0.as_ptr(), gdip::SmoothingModeAntiAlias),
+                )?;
+            }
+            let pen = Pen(output("GdipCreatePen1", |out| {
+                gdip::GdipCreatePen1(argb(self.color), width, gdip::UnitPixel, out)
+            })?);
+            let graphics = graphics.0.as_ptr();
+            let pen = pen.0.as_ptr();
+            if self.solid {
+                // A flat-capped circular stroke has the same inner and outer radii as an annular sector.
+                let diameter = start.max(0.0) + end.max(0.0);
+                let x = cx - diameter * 0.5;
+                let y = cy - diameter * 0.5;
+                let degrees = sweep.to_degrees().clamp(-360.0, 360.0);
+                if degrees.abs() >= 359.999 {
+                    check(
+                        "GdipDrawEllipse",
+                        gdip::GdipDrawEllipse(graphics, pen, x, y, diameter, diameter),
+                    )
+                } else {
+                    check(
+                        "GdipDrawArc",
+                        gdip::GdipDrawArc(
+                            graphics,
+                            pen,
+                            x,
+                            y,
+                            diameter,
+                            diameter,
+                            self.angle.to_degrees(),
+                            degrees,
+                        ),
+                    )
+                }
+            } else {
+                let (sin, cos) = (self.angle + sweep).sin_cos();
+                check(
+                    "GdipDrawLine",
+                    gdip::GdipDrawLine(
+                        graphics,
+                        pen,
+                        cx + cos * start,
+                        cy + sin * start,
+                        cx + cos * end,
+                        cy + sin * end,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+pub fn draw(
     dc: gdi::HDC,
     bounds: &RECT,
-    radius: f32,
+    outline: Outline,
+    fill: &Paint,
+    stroke: Option<(&Paint, f32)>,
+) {
+    let _ = draw_shape(dc, bounds, outline, fill, stroke);
+}
+
+fn draw_shape(
+    dc: gdi::HDC,
+    bounds: &RECT,
+    outline: Outline,
     fill: &Paint,
     stroke: Option<(&Paint, f32)>,
 ) -> Result<(), String> {
@@ -114,7 +215,7 @@ fn draw_rectangle(
         return Ok(());
     }
     crate::image::start_gdiplus()?;
-    let path = RoundedPath::new(rect, radius)?;
+    let path = RoundedPath::new(rect, outline)?;
     // SAFETY: The painter owns the DC throughout the call and no native handles escape it.
     unsafe {
         let graphics = Graphics(output("GdipCreateFromHDC", |graphics| {
@@ -156,13 +257,26 @@ fn draw_rectangle(
 struct RoundedPath(NonNull<gdip::GpPath>);
 
 impl RoundedPath {
-    fn new(rect: gdip::RectF, radius: f32) -> Result<Self, String> {
-        let diameter = (radius * 2.0).min(rect.Width).min(rect.Height).max(0.0);
+    fn new(rect: gdip::RectF, outline: Outline) -> Result<Self, String> {
         // SAFETY: `path` is owned for the duration of every GDI+ call.
         unsafe {
             let path = Self(output("GdipCreatePath", |path| {
                 gdip::GdipCreatePath(gdip::FillModeAlternate, path)
             })?);
+            let Outline::Rectangle(radius) = outline else {
+                check(
+                    "GdipAddPathEllipse",
+                    gdip::GdipAddPathEllipse(
+                        path.0.as_ptr(),
+                        rect.X,
+                        rect.Y,
+                        rect.Width,
+                        rect.Height,
+                    ),
+                )?;
+                return Ok(path);
+            };
+            let diameter = (radius * 2.0).min(rect.Width).min(rect.Height).max(0.0);
             if diameter <= 0.0 {
                 check(
                     "GdipAddPathRectangle",
@@ -378,7 +492,11 @@ pub struct Clip {
 
 impl Clip {
     /// Limits drawing to the rounded geometry while this object is in scope.
-    pub fn rounded(dc: gdi::HDC, bounds: &RECT, radius: f32) -> Option<Self> {
+    pub fn for_outline(dc: gdi::HDC, bounds: &RECT, outline: Outline) -> Option<Self> {
+        let radius = match outline {
+            Outline::Rectangle(radius) => radius,
+            Outline::Ellipse => 0.0,
+        };
         let diameter = ((radius * 2.0).round() as i32)
             .min(bounds.right.saturating_sub(bounds.left))
             .min(bounds.bottom.saturating_sub(bounds.top));
@@ -387,7 +505,9 @@ impl Clip {
         unsafe {
             let saved = gdi::SaveDC(dc);
             let clip = (saved != 0).then(|| Self { dc, saved })?;
-            let region = if diameter > 0 {
+            let region = if matches!(outline, Outline::Ellipse) {
+                gdi::CreateEllipticRgn(bounds.left, bounds.top, bounds.right, bounds.bottom)
+            } else if diameter > 0 {
                 gdi::CreateRoundRectRgn(
                     bounds.left,
                     bounds.top,

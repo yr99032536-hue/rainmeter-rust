@@ -16,6 +16,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::w;
 
+const LEGACY_WINDOWS_CALENDAR: &str = r"shell:AppsFolder\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar";
+const OUTLOOK_CALENDAR: &str = "ms-outlook:launch:calendar";
+
 #[derive(Debug, PartialEq, Eq)]
 enum Request<'a> {
     Open { target: &'a str, args: &'a str },
@@ -69,7 +72,15 @@ pub(crate) fn open(raw: &str, skin_directory: &Path, window: HWND) -> Result<(),
         }
     }
     match parse(raw)? {
-        Request::Open { target, args } => shell_open(target, args, skin_directory, window),
+        Request::Open { target, args } => {
+            if args.is_empty()
+                && target.eq_ignore_ascii_case(LEGACY_WINDOWS_CALENDAR)
+                && shell_open(OUTLOOK_CALENDAR, "", skin_directory, window).is_ok()
+            {
+                return Ok(());
+            }
+            shell_open(target, args, skin_directory, window)
+        }
         Request::StopSound => {
             // SAFETY: No inputs are borrowed when stopping playback.
             unsafe { PlaySoundW(null(), std::ptr::null_mut(), SND_PURGE) };

@@ -74,9 +74,11 @@ impl AlphaSurface {
     }
 
     fn render_skin(&mut self, skin: &Skin) {
-        let bars_only = skin.meters.iter().filter(|m| m.visible).all(|m| {
-            m.container.is_none() && matches!(m.kind, MeterKind::Bar { .. } | MeterKind::Box { .. })
-        });
+        let bars_only = skin.background_image.is_none()
+            && skin.meters.iter().filter(|m| m.visible).all(|m| {
+                m.container.is_none()
+                    && matches!(m.kind, MeterKind::Bar { .. } | MeterKind::Box { .. })
+            });
         if bars_only && self.render(|dc| crate::shape::draw_bars(dc, skin).is_ok()) {
             return;
         }
@@ -301,6 +303,92 @@ fn win32_error(operation: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roundline_fills_an_annular_sector_and_keeps_the_unbound_track() {
+        let mut skin = Skin::from_ini("[Invalid]\nMeasure=RAM\n[Count]\nMeasure=Calc\nFormula=Counter\nMaxValue=4\n\
+            [Track]\nMeter=Roundline\nMeasureName=Invalid\nW=32\nH=32\nSolid=1\nLineLength=14\nLineStart=8\nLineColor=0,0,255\n\
+            [Usage]\nMeter=Roundline\nMeasureName=Count\nW=32\nH=32\nSolid=1\nLineLength=14\nLineStart=8\nLineColor=255,0,0").unwrap();
+        let mut surface = AlphaSurface::new(32, 32).unwrap();
+        let time = unsafe { std::mem::zeroed() };
+        for tick in [1, 2] {
+            skin.update(tick, &time);
+            surface.render_skin(&skin);
+            let pix = surface.black.pixels();
+            assert_eq!(pix[16 * 32 + 16][3], 0);
+            assert_eq!(pix[23 * 32 + 23], [0, 0, 255, 255]);
+            assert_eq!(pix[8 * 32 + 8], [255, 0, 0, 255]);
+            assert_eq!(
+                pix[23 * 32 + 8],
+                if tick == 1 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn changing_roundline_color_updates_the_rendered_pixels() {
+        let mut skin = Skin::from_ini(
+            "[Gauge]\nMeter=Roundline\nW=20\nH=20\nSolid=1\nLineLength=9\nLineStart=4",
+        )
+        .unwrap();
+        let changes = skin.apply_actions("[!SetOption Gauge LineColor 33, 220, 99]", 1);
+        assert!(changes.drawing_changed);
+        let mut surface = AlphaSurface::new(20, 20).unwrap();
+        surface.render_skin(&skin);
+        assert_eq!(surface.black.pixels()[10 * 20 + 17], [99, 220, 33, 255]);
+    }
+
+    #[test]
+    fn histogram_preserves_history_as_new_samples_arrive() {
+        let mut skin = Skin::from_ini(
+            "[Count]\nMeasure=Calc\nFormula=Counter\nMaxValue=4\n\
+            [History]\nMeter=Histogram\nMeasureName=Count\nW=4\nH=4\nPrimaryColor=255,0,0",
+        )
+        .unwrap();
+        let mut surface = AlphaSurface::new(4, 4).unwrap();
+        let time = unsafe { std::mem::zeroed() };
+        for tick in 1..=4 {
+            skin.update(tick, &time);
+        }
+        surface.render_skin(&skin);
+        for (idx, pixel) in surface.black.pixels().iter().enumerate() {
+            assert_eq!(pixel[2] == 255, idx / 4 + idx % 4 >= 3, "pixel {idx}");
+        }
+    }
+
+    #[test]
+    fn clock_hand_rotates_about_meter_center_and_keeps_its_image_offset() {
+        let path = std::env::temp_dir().join(format!("rr-rotator-{}.bmp", std::process::id()));
+        crate::image::test_pixel_bitmap(&path);
+        let mut skin = Skin::from_ini(&format!(
+            "[Minute]\nMeasure=Time\nFormat=%M\n\
+            [Hand]\nMeter=Rotator\nW=12\nH=12\nImageName={}\nMeasureName=Minute\n\
+            ValueRemainder=60\nOffsetX=-4\nOffsetY=0",
+            path.display()
+        ))
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut surface = AlphaSurface::new(12, 12).unwrap();
+        let mut time: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+        for (minute, x, y) in [(0, 10, 6), (15, 5, 10), (30, 1, 5), (45, 6, 1)] {
+            time.wMinute = minute;
+            skin.update(1, &time);
+            surface.render_skin(&skin);
+            let pixels = surface.black.pixels();
+            let brightest = pixels
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, p)| p[2])
+                .unwrap()
+                .0;
+            assert!(pixels[brightest][2] > 100);
+            assert_eq!((brightest % 12, brightest / 12), (x, y), "minute {minute}");
+        }
+    }
 
     #[test]
     fn batched_bars_match_reference_bgra_at_every_pixel() {

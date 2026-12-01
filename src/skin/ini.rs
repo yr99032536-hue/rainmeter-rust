@@ -14,8 +14,16 @@ pub(super) type LoadedIni = (
 );
 
 pub(super) fn read(path: &Path, skins_root: Option<&Path>) -> Result<LoadedIni, String> {
+    read_with_variables(path, skins_root, Options::new())
+}
+
+pub(super) fn read_with_variables(
+    path: &Path,
+    skins_root: Option<&Path>,
+    mut builtins: Options,
+) -> Result<LoadedIni, String> {
     let path = path::absolute(path).map_err(|error| error.to_string())?;
-    let builtins = path_variables(&path, skins_root)?;
+    builtins.extend(path_variables(&path, skins_root)?);
     let mut reader = IniReader {
         builtins,
         ..IniReader::default()
@@ -269,7 +277,7 @@ fn directory_value(path: &Path) -> String {
     path.join("").to_string_lossy().into_owned()
 }
 
-fn decode_file(bytes: &[u8]) -> Result<String, String> {
+pub(super) fn decode_file(bytes: &[u8]) -> Result<String, String> {
     match decode_ini(bytes) {
         Err(_)
             if !bytes.starts_with(&[0xff, 0xfe])
@@ -335,6 +343,8 @@ LeftMouseUpAction="C:\Program Files\App.exe" "arg text"
         let measure = super::super::parse_measure(
             &measure.name,
             &super::super::expand_options(&measure.options, &variables),
+            &std::collections::HashMap::new(),
+            Path::new("."),
         )
         .unwrap();
         let mut actual = String::new();

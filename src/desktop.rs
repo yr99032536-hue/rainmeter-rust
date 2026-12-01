@@ -1,8 +1,8 @@
 use crate::layered::AlphaSurface;
 use crate::settings_watch::{DirectoryWatch, FileStamp};
 use crate::skin::{
-    InlineRange, InlineStyle, Meter, MeterKind, MouseAction, Profile, Selection, Skin, SkinChanges,
-    SkinEffect, TextAlign,
+    DelayedActions, InlineRange, InlineStyle, Meter, MeterKind, MouseAction, Profile, Selection,
+    Skin, SkinChanges, SkinEffect, TextAlign,
 };
 use crate::tooltip::Tooltip;
 use std::cell::{Cell, RefCell};
@@ -30,13 +30,29 @@ use windows_sys::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, KEYEVENTF_KEYUP, ReleaseCapture, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_CONTROL, VK_ESCAPE, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, keybd_event,
+    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    keybd_event,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const UPDATE_TIMER: usize = 1;
 const FADE_TIMER: usize = 2;
+const FIRST_DELAY_TIMER: usize = 3;
 const RUN_ACTIONS: u32 = WM_APP + 20;
+const SNAPSHOT_TRACE: u32 = WM_APP + 83;
+
+thread_local! {
+    // Only windows owned by this process participate in a drag.
+    static DRAG_SELECTION: RefCell<HashMap<HWND, bool>> = RefCell::new(HashMap::new());
+}
+
+fn is_drag_selected(window: HWND) -> bool {
+    DRAG_SELECTION.with_borrow(|windows| windows.get(&window).copied().unwrap_or(false))
+}
+
+fn clear_drag_selection() {
+    DRAG_SELECTION.with_borrow_mut(|windows| windows.values_mut().for_each(|v| *v = false));
+}
 
 struct Options {
     skin: Option<PathBuf>,
@@ -130,6 +146,7 @@ struct WindowState {
     skin: Skin,
     tick: u64,
     trace: Option<File>,
+    diagnostic_trace: Option<File>,
     error: Option<String>,
     window: HWND,
     count: Rc<Cell<usize>>,
@@ -139,14 +156,25 @@ struct WindowState {
     hovered: Option<usize>,
     inside: bool,
     selection: Selection,
-    effects: Vec<(SkinEffect, bool)>,
+    effects: Vec<(SkinEffect, ActionOrigin)>,
+    next_delay_timer: usize,
+    delayed: HashMap<usize, (DelayedActions, ActionOrigin)>,
     fade: Option<Fade>,
     alpha_size: (i32, i32),
+    toggle_drag_selection: bool,
+    suppress_click: bool,
     drag_origin: Option<(i32, i32)>,
     drag_finished: Option<(i32, i32)>,
     fade_hidden: bool,
     tooltip: Option<Tooltip>,
     tooltip_point: Option<(i32, i32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionOrigin {
+    Automatic,
+    User,
+    DelayedAutomatic,
 }
 
 struct Fade {
@@ -188,6 +216,11 @@ impl Runtime<'_> {
             skin,
             tick: 0,
             trace,
+            diagnostic_trace: profile_trace
+                .as_ref()
+                .map(File::try_clone)
+                .transpose()
+                .map_err(|e| e.to_string())?,
             error: None,
             window: null_mut(),
             count: Rc::clone(self.count),
@@ -200,10 +233,14 @@ impl Runtime<'_> {
             effects: changes
                 .effects
                 .into_iter()
-                .map(|effect| (effect, false))
+                .map(|effect| (effect, ActionOrigin::Automatic))
                 .collect(),
+            next_delay_timer: FIRST_DELAY_TIMER,
+            delayed: HashMap::new(),
             fade: None,
             alpha_size: size,
+            toggle_drag_selection: false,
+            suppress_click: false,
             drag_origin: None,
             drag_finished: None,
             fade_hidden: false,
@@ -248,7 +285,6 @@ impl Runtime<'_> {
         if let Err(error) = result {
             // SAFETY: No other thread uses the window's state.
             unsafe { DestroyWindow(window) };
-            record_profile(profile_trace, "error", &selection, &error)?;
             return Err(error);
         }
         states.push(state);
@@ -278,25 +314,58 @@ impl Runtime<'_> {
                             | SkinEffect::WriteKey(_)
                             | SkinEffect::Refresh(Some(_))
                             | SkinEffect::RefreshGroup(_)
-                            | SkinEffect::Activate(_, _)
+                            | SkinEffect::Activate { .. }
                     )
                 {
                     continue;
                 }
                 if let Err(error) = self.effect(states, index, effect, input, trace) {
+                    let _ = record_profile(trace, "error", &states[index].selection, &error);
+                    if self.using_profile && trace.is_none() {
+                        log_skin_error(&states[index].selection.path, &error);
+                    }
                     eprintln!("{error}");
                 }
+            }
+        }
+        for index in 0..states.len() {
+            if std::mem::take(&mut states[index].toggle_drag_selection) {
+                let source = &states[index];
+                let mut groups = source.skin.drag_groups.clone();
+                groups.extend_from_slice(&source.selection.profile_drag_groups);
+                DRAG_SELECTION.with_borrow_mut(|windows| {
+                    if let Some(selected) = windows.get_mut(&source.window) {
+                        *selected = !*selected;
+                        if !*selected {
+                            return;
+                        }
+                    }
+                    for state in states.iter() {
+                        if state
+                            .skin
+                            .drag_groups
+                            .iter()
+                            .chain(&state.selection.profile_drag_groups)
+                            .any(|group| groups.contains(group))
+                            && let Some(selected) = windows.get_mut(&state.window)
+                        {
+                            *selected = true;
+                        }
+                    }
+                });
             }
         }
         for index in 0..states.len() {
             let Some((dx, dy)) = states[index].drag_finished.take() else {
                 continue;
             };
-            let groups = states[index].skin.drag_groups.clone();
+            if (dx, dy) == (0, 0) {
+                continue;
+            }
+            let group_drag = is_drag_selected(states[index].window);
             for (other, state) in states.iter_mut().enumerate() {
                 if state.window.is_null()
-                    || (other != index
-                        && !state.skin.drag_groups.iter().any(|g| groups.contains(g)))
+                    || (other != index && !(group_drag && is_drag_selected(state.window)))
                 {
                     continue;
                 }
@@ -307,7 +376,8 @@ impl Runtime<'_> {
                 let (x, y) = window_position(state.window);
                 state.selection.x = x;
                 state.selection.y = y;
-                if let Some(profile) = self.profile
+                if state.selection.save_position
+                    && let Some(profile) = self.profile
                     && let Some(config) = self.config(&state.selection)
                 {
                     let _ = write_ini(profile, &config, "WindowX", &x.to_string());
@@ -332,12 +402,38 @@ impl Runtime<'_> {
         states: &mut Vec<Box<WindowState>>,
         index: usize,
         effect: SkinEffect,
-        input: bool,
+        origin: ActionOrigin,
         trace: &mut Option<File>,
     ) -> Result<(), String> {
+        let input = origin == ActionOrigin::User;
         let source = states[index].window;
         let selection = states[index].selection.clone();
         match effect {
+            SkinEffect::Delay(millis, actions) => {
+                let state = &mut states[index];
+                let id = state.next_delay_timer;
+                state.next_delay_timer = id.checked_add(1).ok_or("Ran out of delay timer IDs")?;
+                if unsafe { SetTimer(source, id, millis, None) } == 0 {
+                    return Err(last_error("SetTimer"));
+                }
+                state.delayed.insert(id, (actions, origin));
+            }
+            SkinEffect::EmptyRecycleBin(silent) => {
+                if input {
+                    use windows_sys::Win32::UI::Shell::{
+                        SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW,
+                    };
+                    let flags = if silent {
+                        SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
+                    } else {
+                        0
+                    };
+                    let result = unsafe { SHEmptyRecycleBinW(source, std::ptr::null(), flags) };
+                    if result < 0 {
+                        return Err(format!("EmptyRecycleBin failed ({result:#x})"));
+                    }
+                }
+            }
             SkinEffect::Open(command) if input => {
                 let folder = states[index].skin.folder.clone();
                 let config = self.config(&selection);
@@ -414,24 +510,16 @@ impl Runtime<'_> {
                 }
             }
             SkinEffect::Deactivate(config) => {
+                let config = config.map(|config| states[index].skin.config_target(&config, None).0);
                 let found = self.find_target(states, index, config.as_deref());
                 for target in found {
-                    let state = &states[target];
-                    if input
-                        && let Some(profile) = self.profile
-                        && let Some(config) = self.config(&state.selection)
-                    {
-                        write_ini(profile, &config, "Active", "0")?;
-                    }
-                    // SAFETY: All windows belong to the current message loop.
-                    unsafe { DestroyWindow(state.window) };
+                    self.deactivate(&states[target], input)?;
                 }
             }
             SkinEffect::Refresh(config) => {
+                let config = config.map(|config| states[index].skin.config_target(&config, None).0);
                 let targets = self.find_target(states, index, config.as_deref());
-                for target in targets {
-                    self.refresh(states, target, trace)?;
-                }
+                self.refresh_targets(states, targets, trace);
             }
             SkinEffect::RefreshGroup(group) => {
                 let targets = states
@@ -447,32 +535,42 @@ impl Runtime<'_> {
                         .then_some(index)
                     })
                     .collect::<Vec<_>>();
-                for target in targets {
-                    self.refresh(states, target, trace)?;
-                }
+                self.refresh_targets(states, targets, trace);
             }
             SkinEffect::Update => states[index].update(true)?,
-            SkinEffect::Activate(config, file) if input => {
+            SkinEffect::Activate {
+                config,
+                file,
+                toggle,
+            } if input || origin == ActionOrigin::DelayedAutomatic && !source.is_null() => {
                 let root = self.root.ok_or("ActivateConfig needs a skin root")?;
+                let (config, file) = states[index].skin.config_target(&config, file.as_deref());
                 let current = self
                     .find_target(states, index, Some(&config))
                     .first()
                     .copied();
+                if toggle && let Some(i) = current {
+                    return self.deactivate(&states[i], true);
+                }
                 let mut next = current
                     .map_or(&selection, |i| &states[i].selection)
                     .configured(root, &config, file.as_deref())?;
-                if current.is_none() {
-                    (next.x, next.y) = cursor_position();
+                if current.is_none()
+                    && let Some(profile) = self.profile
+                {
+                    next.restore_settings(profile, &config, cursor_position())?;
+                }
+                if let Some(i) = current
+                    && states[i].selection.path == next.path
+                {
+                    show_fade(&mut states[i], true, false);
+                    return Ok(());
                 }
                 let (skin, _) = Skin::load_selected(&next, Some(root))?;
+                self.add(states, next, skin, None, trace)?;
                 if let Some(i) = current {
-                    if states[i].selection.path == next.path {
-                        show_fade(&mut states[i], true, false);
-                        return Ok(());
-                    }
                     unsafe { DestroyWindow(states[i].window) };
                 }
-                self.add(states, next, skin, None, trace)?;
                 if let Some(profile) = self.profile {
                     let active = &states.last().ok_or("Missing activated skin")?.selection;
                     write_ini(
@@ -481,11 +579,16 @@ impl Runtime<'_> {
                         "Active",
                         &active.active_index()?.to_string(),
                     )?;
-                    write_ini(profile, &config, "WindowX", &active.x.to_string())?;
-                    write_ini(profile, &config, "WindowY", &active.y.to_string())?;
+                    if active.save_position {
+                        for (key, coordinate) in [("WindowX", active.x), ("WindowY", active.y)] {
+                            if read_ini(profile, &config, key)?.is_empty() {
+                                write_ini(profile, &config, key, &coordinate.to_string())?;
+                            }
+                        }
+                    }
                 }
             }
-            SkinEffect::Activate(_, _) => {}
+            SkinEffect::Activate { .. } => {}
             SkinEffect::WriteKey(values) => {
                 let path = if values.len() == 3 {
                     selection.path.clone()
@@ -521,6 +624,18 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    fn deactivate(&self, state: &WindowState, persist: bool) -> Result<(), String> {
+        if persist
+            && let Some(profile) = self.profile
+            && let Some(config) = self.config(&state.selection)
+        {
+            write_ini(profile, &config, "Active", "0")?;
+        }
+        // SAFETY: All windows belong to the current message loop.
+        unsafe { DestroyWindow(state.window) };
+        Ok(())
+    }
+
     fn refresh(
         &self,
         states: &mut Vec<Box<WindowState>>,
@@ -532,6 +647,7 @@ impl Runtime<'_> {
         (selected.x, selected.y) = window_position(state.window);
         let (mut skin, warnings) = Skin::load_selected(&selected, self.root)?;
         if skin.reuse_plugins_from(&mut state.skin) {
+            state.cancel_delays();
             state.hide_tooltip();
             state.hovered = None;
             state.inside = false;
@@ -550,15 +666,16 @@ impl Runtime<'_> {
             state.skin = skin;
             state.selection = selected;
             state.tick = 0;
-            state.apply_changes(initial, false)?;
+            state.apply_changes(initial, ActionOrigin::Automatic)?;
             state.update(false)?;
             let dimensions = format!("{}x{}", state.skin.width, state.skin.height);
             return record_profile(trace, "reloaded", &state.selection, &dimensions);
         }
         let hidden = state.fade_hidden;
-        // SAFETY: Plugin ownership is released on this thread before recreating the window.
-        unsafe { DestroyWindow(state.window) };
+        let previous = state.window;
         self.add(states, selected, skin, None, trace)?;
+        // Keep the live widget until the replacement has loaded its plugins and drawn a frame.
+        unsafe { DestroyWindow(previous) };
         if hidden && let Some(new) = states.last_mut() {
             show_fade(new, false, false);
         }
@@ -583,8 +700,21 @@ impl Runtime<'_> {
                 })
                 .collect::<Vec<_>>()
         };
-        for index in changed {
+        self.refresh_targets(states, changed, trace);
+    }
+
+    fn refresh_targets(
+        &self,
+        states: &mut Vec<Box<WindowState>>,
+        targets: Vec<usize>,
+        trace: &mut Option<File>,
+    ) {
+        for index in targets {
             if let Err(error) = self.refresh(states, index, trace) {
+                let _ = record_profile(trace, "error", &states[index].selection, &error);
+                if self.using_profile && trace.is_none() {
+                    log_skin_error(&states[index].selection.path, &error);
+                }
                 eprintln!("Could not reload changed skin: {error}");
             }
         }
@@ -763,6 +893,31 @@ fn write_ini(file: &Path, section: &str, key: &str, value: &str) -> Result<(), S
 }
 
 impl WindowState {
+    fn cancel_delays(&mut self) {
+        for (timer, _) in self.delayed.drain() {
+            unsafe {
+                KillTimer(self.window, timer);
+            }
+        }
+    }
+
+    fn resume_delay(&mut self, timer: usize) {
+        let Some((commands, origin)) = self.delayed.remove(&timer) else {
+            return;
+        };
+        unsafe {
+            KillTimer(self.window, timer);
+        }
+        let origin = if origin == ActionOrigin::User {
+            origin
+        } else {
+            ActionOrigin::DelayedAutomatic
+        };
+        let changes = self.skin.resume_actions(commands, self.tick);
+        if let Err(error) = self.apply_changes(changes, origin) {
+            self.error = Some(error);
+        }
+    }
     fn update(&mut self, force_present: bool) -> Result<(), String> {
         // SAFETY: GetLocalTime initializes the SYSTEMTIME passed by reference.
         let time = unsafe {
@@ -772,6 +927,9 @@ impl WindowState {
         };
         self.tick += 1;
         let mut changes = self.skin.update(self.tick, &time);
+        if let Some(error) = self.skin.script_error.take() {
+            return Err(error);
+        }
         if let Some(trace) = &mut self.trace {
             writeln!(
                 trace,
@@ -781,16 +939,16 @@ impl WindowState {
             .map_err(|error| error.to_string())?;
         }
         changes.drawing_changed |= force_present;
-        self.apply_changes(changes, false)
+        self.apply_changes(changes, ActionOrigin::Automatic)
     }
 
-    fn apply_changes(&mut self, changes: SkinChanges, input: bool) -> Result<(), String> {
+    fn apply_changes(&mut self, changes: SkinChanges, origin: ActionOrigin) -> Result<(), String> {
         if !changes.effects.is_empty() {
             // SAFETY: This wakes GetMessage if the callback was invoked by a sent Win32 message.
             unsafe { PostMessageW(self.window, RUN_ACTIONS, 0, 0) };
         }
         self.effects
-            .extend(changes.effects.into_iter().map(|effect| (effect, input)));
+            .extend(changes.effects.into_iter().map(|effect| (effect, origin)));
         let new_opacity = changes.opacity.filter(|opacity| *opacity != self.opacity);
         let size = (self.skin.width, self.skin.height);
         let resize = self.alpha_size != size;
@@ -849,7 +1007,12 @@ impl WindowState {
 
     fn invoke(&mut self, action: &str, input: bool) {
         let changes = self.skin.apply_actions(action, self.tick);
-        if let Err(error) = self.apply_changes(changes, input) {
+        let origin = if input {
+            ActionOrigin::User
+        } else {
+            ActionOrigin::Automatic
+        };
+        if let Err(error) = self.apply_changes(changes, origin) {
             self.error = Some(error);
         }
     }
@@ -919,9 +1082,9 @@ pub fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let using_profile = options.profile.is_some();
     let profile_path = options.profile;
-    let (root, selections) = if let Some(path) = &profile_path {
+    let (root, selections, mut errors) = if let Some(path) = &profile_path {
         let profile = Profile::read(path)?;
-        (Some(profile.root), profile.selections)
+        (Some(profile.root), profile.selections, profile.errors)
     } else {
         let selection = Selection {
             path: options.skin.ok_or("missing skin path")?,
@@ -931,15 +1094,25 @@ pub fn run() -> Result<(), String> {
             alpha: 255,
             click_through: false,
             draggable: true,
+            save_position: true,
+            profile_drag_groups: Vec::new(),
             snap_edges: false,
             keep_on_screen: false,
             settings_dir: None,
             program_dir: None,
         };
-        (options.skins_root, vec![selection])
+        (options.skins_root, vec![selection], Vec::new())
     };
     let mut prepared = Vec::new();
-    let mut errors = Vec::new();
+    let log_skips = using_profile && !options.check && profile_trace.is_none();
+    if let Some(path) = &profile_path {
+        for error in &errors {
+            record_entry(&mut profile_trace, "error", path, error)?;
+            if log_skips {
+                log_skin_error(path, error);
+            }
+        }
+    }
     for selection in selections {
         match Skin::load_selected(&selection, root.as_deref()) {
             Ok((skin, warnings)) => {
@@ -950,11 +1123,14 @@ pub fn run() -> Result<(), String> {
             }
             Err(error) => {
                 record_profile(&mut profile_trace, "error", &selection, &error)?;
+                if log_skips {
+                    log_skin_error(&selection.path, &error);
+                }
                 errors.push(error);
             }
         }
     }
-    if !errors.is_empty() {
+    if prepared.is_empty() {
         return Err(errors.join("\n"));
     }
     if options.check {
@@ -981,7 +1157,11 @@ pub fn run() -> Result<(), String> {
                 }
             }
         }
-        return Ok(());
+        return if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        };
     }
     let _com = ComApartment::initialize()?;
     let watch_root = root
@@ -1031,13 +1211,23 @@ pub fn run() -> Result<(), String> {
                 using_profile,
             };
             for (skin, selection) in prepared {
-                runtime.add(
+                let path = selection.path.clone();
+                if let Err(error) = runtime.add(
                     &mut states,
                     selection,
                     skin,
                     trace.take(),
                     &mut profile_trace,
-                )?;
+                ) {
+                    record_entry(&mut profile_trace, "error", &path, &error)?;
+                    if log_skips {
+                        log_skin_error(&path, &error);
+                    }
+                    errors.push(format!("{}: {error}", path.display()));
+                }
+            }
+            if states.is_empty() {
+                return Err(errors.join("\n"));
             }
             runtime.dispatch(&mut states, &mut profile_trace);
             let mut message = std::mem::zeroed();
@@ -1127,17 +1317,60 @@ impl Drop for ComApartment {
     }
 }
 
+fn log_skin_error(path: &Path, message: &str) {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = PathBuf::from(local).join("Rainmeter Rust").join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let log = dir.join("skin-errors.log");
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() >= 512 * 1024) {
+        let _ = std::fs::rename(&log, dir.join("skin-errors.previous.log"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
+        let mut now = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut now) };
+        let _ = writeln!(
+            file,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}\t{}\t{}",
+            now.wYear,
+            now.wMonth,
+            now.wDay,
+            now.wHour,
+            now.wMinute,
+            now.wSecond,
+            path.display(),
+            message.replace(['\r', '\n', '\t'], " ")
+        );
+    }
+}
+
 fn record_profile(
     trace: &mut Option<File>,
     marker: &str,
     selection: &Selection,
     message: &str,
 ) -> Result<(), String> {
+    record_entry(trace, marker, &selection.path, message)
+}
+
+fn record_entry(
+    trace: &mut Option<File>,
+    marker: &str,
+    path: &Path,
+    message: &str,
+) -> Result<(), String> {
     if let Some(trace) = trace {
         writeln!(
             trace,
             "{marker}\t{}\t{}",
-            selection.path.display(),
+            path.display(),
             message.replace(['\t', '\n', '\r'], " ")
         )
         .map_err(|error| error.to_string())?;
@@ -1183,6 +1416,7 @@ unsafe fn create_widget(
         }
         (*state).window = window;
         (*state).count.set((*state).count.get() + 1);
+        DRAG_SELECTION.with_borrow_mut(|windows| windows.insert(window, false));
         set_order(window, selection.z);
         Ok(window)
     }
@@ -1204,6 +1438,17 @@ unsafe extern "system" fn window_proc(
         }
         let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut WindowState;
         match message {
+            SNAPSHOT_TRACE if !state.is_null() => {
+                let state = &mut *state;
+                if let Some(trace) = &mut state.diagnostic_trace {
+                    let _ = state.skin.write_snapshot(trace, state.tick);
+                }
+                0
+            }
+            WM_TIMER if wparam >= FIRST_DELAY_TIMER && !state.is_null() => {
+                (*state).resume_delay(wparam);
+                0
+            }
             WM_TIMER if wparam == UPDATE_TIMER && !state.is_null() => {
                 if let Err(error) = (*state).update(false) {
                     (*state).error = Some(error);
@@ -1299,12 +1544,27 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            WM_ACTIVATEAPP if wparam == 0 => {
+                clear_drag_selection();
+                DefWindowProcW(window, message, wparam, lparam)
+            }
             WM_LBUTTONDOWN if !state.is_null() => {
+                if GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) < 0 {
+                    (*state).toggle_drag_selection = true;
+                    (*state).suppress_click = true;
+                    PostMessageW(window, RUN_ACTIONS, 0, 0);
+                    return 0;
+                }
+                let selected = is_drag_selected(window);
+                if !selected {
+                    clear_drag_selection();
+                }
                 let (x, y) = mouse_point(lparam);
                 let skin = &(*state).skin;
-                if (*state).draggable
-                    && skin.mouse_at(MouseAction::Left, x, y).is_none()
-                    && skin.mouse_at(MouseAction::Double, x, y).is_none()
+                if selected
+                    || ((*state).draggable
+                        && skin.mouse_at(MouseAction::Left, x, y).is_none()
+                        && skin.mouse_at(MouseAction::Double, x, y).is_none())
                 {
                     ReleaseCapture();
                     SendMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
@@ -1313,6 +1573,11 @@ unsafe extern "system" fn window_proc(
             }
             WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_MBUTTONUP if !state.is_null() => {
                 (*state).hide_tooltip();
+                if message == WM_LBUTTONUP
+                    && (std::mem::take(&mut (*state).suppress_click) || is_drag_selected(window))
+                {
+                    return 0;
+                }
                 let (x, y) = mouse_point(lparam);
                 let event = match message {
                     WM_LBUTTONUP => MouseAction::Left,
@@ -1321,17 +1586,23 @@ unsafe extern "system" fn window_proc(
                     _ => MouseAction::Middle,
                 };
                 if message == WM_RBUTTONUP && GetKeyState(VK_CONTROL as i32) < 0 {
-                    (*state).effects.push((SkinEffect::Menu(false), true));
+                    (*state)
+                        .effects
+                        .push((SkinEffect::Menu(false), ActionOrigin::User));
                 } else if let Some(action) = (*state).skin.mouse_at(event, x, y).map(str::to_owned)
                 {
                     (*state).invoke(&action, true);
                 } else if message == WM_RBUTTONUP {
-                    (*state).effects.push((SkinEffect::Menu(false), true));
+                    (*state)
+                        .effects
+                        .push((SkinEffect::Menu(false), ActionOrigin::User));
                 }
                 0
             }
             WM_CONTEXTMENU if !state.is_null() => {
-                (*state).effects.push((SkinEffect::Menu(false), true));
+                (*state)
+                    .effects
+                    .push((SkinEffect::Menu(false), ActionOrigin::User));
                 PostMessageW(window, RUN_ACTIONS, 0, 0);
                 0
             }
@@ -1368,7 +1639,7 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_MOVING if !state.is_null() && lparam != 0 => {
-                constrain_drag(&mut *(lparam as *mut RECT), &(*state).selection);
+                constrain_drag(window, &mut *(lparam as *mut RECT), &(*state).selection);
                 1
             }
             WM_EXITSIZEMOVE if !state.is_null() => {
@@ -1383,9 +1654,11 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_DESTROY => {
+                DRAG_SELECTION.with_borrow_mut(|windows| windows.remove(&window));
                 KillTimer(window, UPDATE_TIMER);
                 KillTimer(window, FADE_TIMER);
                 if !state.is_null() && (*state).window == window {
+                    (*state).cancel_delays();
                     (*state).skin.finalize_plugins();
                     (*state).tooltip.take();
                     (*state).window = null_mut();
@@ -1453,39 +1726,69 @@ fn move_window(window: HWND, x: i32, y: i32) {
     };
 }
 
-fn constrain_drag(rect: &mut RECT, selection: &Selection) {
-    if !selection.snap_edges && !selection.keep_on_screen {
+fn constrain_drag(window: HWND, rect: &mut RECT, selection: &Selection) {
+    let snap = selection.snap_edges && unsafe { GetKeyState(VK_CONTROL as i32) } >= 0;
+    let keep = selection.keep_on_screen && !is_drag_selected(window);
+    if !snap && !keep {
         return;
     }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
     unsafe {
         let monitor = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..std::mem::zeroed()
-        };
         if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
             return;
         }
-        let work = info.rcWork;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        let align = |start: i32, len: i32, min: i32, end: i32| {
-            let max = (end - len).max(min);
-            if selection.snap_edges && (start - min).abs() <= 10 {
-                min
-            } else if selection.snap_edges && (start - max).abs() <= 10 {
-                max
-            } else if selection.keep_on_screen {
-                start.clamp(min, max)
-            } else {
-                start
+    }
+    let work = info.rcWork;
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let mut dx = None;
+    let mut dy = None;
+    if snap {
+        let nearer = |best: &mut Option<i32>, delta: i32| {
+            if (-10..=10).contains(&delta) && best.is_none_or(|n| delta.abs() < n.abs()) {
+                *best = Some(delta);
             }
         };
-        rect.left = align(rect.left, width, work.left, work.right);
-        rect.top = align(rect.top, height, work.top, work.bottom);
-        rect.right = rect.left + width;
-        rect.bottom = rect.top + height;
+        nearer(&mut dx, work.left - rect.left);
+        nearer(&mut dx, work.right - rect.right);
+        nearer(&mut dy, work.top - rect.top);
+        nearer(&mut dy, work.bottom - rect.bottom);
+        DRAG_SELECTION.with_borrow(|windows| {
+            for (&other, &selected) in windows {
+                if other == window || selected || unsafe { IsWindowVisible(other) } == 0 {
+                    continue;
+                }
+                let mut neighbor: RECT = unsafe { std::mem::zeroed() };
+                if unsafe { GetWindowRect(other, &mut neighbor) } == 0 {
+                    continue;
+                }
+                if rect.top < neighbor.bottom && rect.bottom > neighbor.top {
+                    nearer(&mut dx, neighbor.left - rect.right);
+                    nearer(&mut dx, neighbor.right - rect.left);
+                }
+                if rect.left < neighbor.right && rect.right > neighbor.left {
+                    nearer(&mut dy, neighbor.top - rect.bottom);
+                    nearer(&mut dy, neighbor.bottom - rect.top);
+                }
+            }
+        });
     }
+    rect.left += dx.unwrap_or_default();
+    rect.top += dy.unwrap_or_default();
+    if keep {
+        rect.left = rect
+            .left
+            .clamp(work.left, (work.right - width).max(work.left));
+        rect.top = rect
+            .top
+            .clamp(work.top, (work.bottom - height).max(work.top));
+    }
+    rect.right = rect.left + width;
+    rect.bottom = rect.top + height;
 }
 
 fn show_fade(state: &mut WindowState, showing: bool, animate: bool) {
@@ -1624,6 +1927,9 @@ pub(crate) fn draw_contents(dc: HDC, skin: &Skin) {
         bottom: skin.height,
     };
     fill(dc, &panel, skin.background);
+    if let Some(image) = &skin.background_image {
+        image.draw_background(dc, &panel, skin.background_margins);
+    }
     for meter in skin
         .meters
         .iter()
@@ -1635,11 +1941,11 @@ pub(crate) fn draw_contents(dc: HDC, skin: &Skin) {
             .filter(|child| child.container.as_deref() == Some(&meter.name));
         if let Some(first) = children.next() {
             let clip = meter.geometry_bounds();
-            let radius = match &meter.kind {
-                MeterKind::Shape { radius, .. } => *radius,
-                _ => 0.0,
+            let outline = match &meter.kind {
+                MeterKind::Shape { outline, .. } => *outline,
+                _ => crate::shape::Outline::Rectangle(0.0),
             };
-            if let Some(_clip) = crate::shape::Clip::rounded(dc, &clip, radius) {
+            if let Some(_clip) = crate::shape::Clip::for_outline(dc, &clip, outline) {
                 for child in std::iter::once(first)
                     .chain(children)
                     .filter(|child| child.visible)
@@ -1662,9 +1968,21 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
         bottom: bounds.bottom.saturating_add(y),
     };
     match &meter.kind {
+        MeterKind::Histogram { graph, background } => {
+            fill(dc, &bounds, *background);
+            graph.draw(&bounds, |rect, color| fill(dc, &rect, color));
+        }
+        MeterKind::RoundLine {
+            line,
+            fraction,
+            background,
+        } => {
+            fill(dc, &bounds, *background);
+            let _ = line.draw(dc, &bounds, *fraction as f32);
+        }
         MeterKind::Box { color } => fill(dc, &bounds, *color),
         MeterKind::Shape {
-            radius,
+            outline,
             fill,
             stroke,
             ..
@@ -1672,7 +1990,7 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
             crate::shape::draw(
                 dc,
                 &bounds,
-                *radius,
+                *outline,
                 fill,
                 stroke.as_ref().map(|(paint, width)| (paint, *width)),
             );
@@ -1683,9 +2001,21 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
             background,
             frame,
             effects,
+            rotation,
         } => {
             fill(dc, &bounds, *background);
             if let Some(image) = image {
+                if let Some(rotation) = rotation {
+                    image.draw_rotated(
+                        dc,
+                        &bounds,
+                        rotation.pivot,
+                        rotation.angle,
+                        *tint,
+                        *effects,
+                    );
+                    return;
+                }
                 let source = frame.map(|[left, top, right, bottom]| RECT {
                     left,
                     top,
@@ -1760,7 +2090,13 @@ fn fill(dc: HDC, rect: &RECT, color: [u8; 4]) {
         return;
     }
     if color[3] < 255 {
-        crate::shape::draw(dc, rect, 0.0, &crate::shape::Paint::Solid(color), None);
+        crate::shape::draw(
+            dc,
+            rect,
+            crate::shape::Outline::Rectangle(0.0),
+            &crate::shape::Paint::Solid(color),
+            None,
+        );
         return;
     }
     // SAFETY: `dc` is live during drawing and FillRect does not take ownership of the brush.

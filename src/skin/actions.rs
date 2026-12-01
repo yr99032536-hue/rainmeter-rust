@@ -1,9 +1,9 @@
-pub(super) enum Command<'a> {
+pub(super) enum Command {
     Bang(Vec<String>),
-    Open(&'a str),
+    Open(String),
 }
 
-pub(super) fn commands(action: &str) -> Vec<Command<'_>> {
+pub(super) fn commands(action: &str) -> Vec<Command> {
     let action = action.trim();
     let has_execute_prefix = action
         .get(..8)
@@ -48,11 +48,11 @@ pub(super) fn commands(action: &str) -> Vec<Command<'_>> {
     commands
 }
 
-fn command(command: &str) -> Command<'_> {
+fn command(command: &str) -> Command {
     if command.starts_with('!') {
         Command::Bang(arguments(command))
     } else {
-        Command::Open(command)
+        Command::Open(command.to_owned())
     }
 }
 
@@ -97,7 +97,7 @@ mod tests {
         );
         assert!(matches!(
             commands(r#"shell:RecycleBinFolder"#).as_slice(),
-            [Command::Open("shell:RecycleBinFolder")]
+            [Command::Open(target)] if target == "shell:RecycleBinFolder"
         ));
     }
 }

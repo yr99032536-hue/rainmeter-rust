@@ -1,5 +1,6 @@
 #[path = "../rm-plugin-abi/src/abi.rs"]
 mod abi;
+mod web_now_playing;
 
 use abi::{BRIDGE_VERSION, MeasureBridge, MeasureCalls, SkinBridge};
 use std::cell::{Cell, RefCell};
@@ -50,7 +51,8 @@ pub struct PluginHost {
     skin_bridge: Rc<SkinBridge>,
     dirs: Vec<PathBuf>,
     bridge_library: RefCell<Option<Rc<Module>>>,
-    modules: RefCell<HashMap<PathBuf, Option<Rc<Module>>>>,
+    modules: RefCell<HashMap<PathBuf, Rc<Module>>>,
+    use_windows_media: Cell<bool>,
 }
 
 struct HostSkin {
@@ -71,7 +73,18 @@ struct HostMeasure {
     skin_bridge: *const SkinBridge,
 }
 
-pub struct PluginMeasure {
+pub struct PluginMeasure(PluginBackend);
+
+enum PluginBackend {
+    Sdk(Box<SdkMeasure>),
+    WindowsMedia {
+        measure: web_now_playing::Measure,
+        shared: Arc<HostSkin>,
+        key: String,
+    },
+}
+
+struct SdkMeasure {
     _plugin: Rc<Module>,
     _bridge_library: Rc<Module>,
     _skin_bridge: Rc<SkinBridge>,
@@ -119,6 +132,7 @@ impl PluginHost {
             dirs,
             bridge_library: RefCell::default(),
             modules: RefCell::default(),
+            use_windows_media: Cell::default(),
         })
     }
 
@@ -162,37 +176,41 @@ impl PluginHost {
         } else {
             return Err(format!("Unsupported plugin extension: {plugin_name:?}"));
         };
-        let path = self
-            .dirs
-            .iter()
-            .find_map(|dir| {
-                let file = dir.join(&filename);
-                file.is_file().then_some(file)
-            })
-            .ok_or_else(|| {
-                format!(
-                    "Plugin {} was not found in the supplied plugin directories",
-                    filename.display()
-                )
-            })?;
+        let web_now_playing = filename
+            .as_os_str()
+            .eq_ignore_ascii_case("WebNowPlaying.dll");
+        if web_now_playing && self.use_windows_media.get() {
+            return Ok(self.windows_media_measure(measure_name));
+        }
+        let path = self.dirs.iter().find_map(|dir| {
+            let file = dir.join(&filename);
+            file.is_file().then_some(file)
+        });
+        if web_now_playing {
+            let adapter = match &path {
+                Some(_) => check_web_now_playing_listener(),
+                None => Err("WebNowPlaying.dll was not found".into()),
+            };
+            if let Err(error) = adapter {
+                eprintln!("{error}. Using the Windows media session if enabled.");
+                self.use_windows_media.set(true);
+                return Ok(self.windows_media_measure(measure_name));
+            }
+        }
+        let path = path.ok_or_else(|| {
+            format!(
+                "Plugin {} was not found in the supplied plugin directories",
+                filename.display()
+            )
+        })?;
 
         let bridge_library = self.bridge_library()?;
         let mut modules = self.modules.borrow_mut();
         let module = match modules.get(&path) {
-            Some(Some(module)) => Rc::clone(module),
-            Some(None) => return Ok(None),
+            Some(module) => Rc::clone(module),
             None => {
-                if filename
-                    .as_os_str()
-                    .eq_ignore_ascii_case("WebNowPlaying.dll")
-                    && let Err(error) = check_web_now_playing_listener()
-                {
-                    eprintln!("{error}");
-                    modules.insert(path, None);
-                    return Ok(None);
-                }
                 let module = Rc::new(Module::load(&path)?);
-                modules.insert(path, Some(Rc::clone(&module)));
+                modules.insert(path, Rc::clone(&module));
                 module
             }
         };
@@ -233,21 +251,51 @@ impl PluginHost {
             if easy_blur {
                 BLUR_IMAGES_PENDING.set(true);
             }
-            Ok(Some(PluginMeasure {
-                _plugin: module,
-                _bridge_library: bridge_library,
-                _skin_bridge: Rc::clone(&self.skin_bridge),
-                _measure_bridge: measure_bridge,
-                context,
-                data,
-                update,
-                get_string,
-                execute,
-                finalize,
-                easy_blur,
-                max,
-            }))
+            Ok(Some(PluginMeasure(PluginBackend::Sdk(Box::new(
+                SdkMeasure {
+                    _plugin: module,
+                    _bridge_library: bridge_library,
+                    _skin_bridge: Rc::clone(&self.skin_bridge),
+                    _measure_bridge: measure_bridge,
+                    context,
+                    data,
+                    update,
+                    get_string,
+                    execute,
+                    finalize,
+                    easy_blur,
+                    max,
+                },
+            )))))
         }
+    }
+
+    fn windows_media_measure(&self, name: &str) -> Option<PluginMeasure> {
+        if std::env::var_os("LOCALAPPDATA").is_some_and(|folder| {
+            Path::new(&folder)
+                .join("WebNowPlaying/disable_native_apis")
+                .exists()
+        }) {
+            return None;
+        }
+        let key = name.to_ascii_lowercase();
+        let option = |name| {
+            self.shared
+                .sections
+                .get(&key)
+                .and_then(|options| options.get(name))
+                .map_or_else(String::new, |value| self.shared.expand(value, false, 0))
+        };
+        let measure = web_now_playing::Measure::new(
+            &option("playertype"),
+            &option("defaultpath"),
+            &self.shared.folder,
+        );
+        Some(PluginMeasure(PluginBackend::WindowsMedia {
+            measure,
+            shared: Arc::clone(&self.shared),
+            key,
+        }))
     }
 
     fn bridge_library(&self) -> Result<Rc<Module>, String> {
@@ -284,42 +332,65 @@ fn check_web_now_playing_listener() -> Result<(), String> {
         return Ok(());
     }
     // A Windows port exclusion blocks binding without accepting TCP connections.
-    TcpListener::bind(endpoint).map(drop).map_err(|error| {
-        format!("WebNowPlaying cannot use its extension port {endpoint}: {error}")
-    })
+    TcpListener::bind(endpoint)
+        .map(drop)
+        .map_err(|error| format!("WebNowPlaying cannot use its extension port {endpoint}: {error}"))
 }
 
 impl PluginMeasure {
     pub fn max(&self) -> f64 {
-        self.max
+        match &self.0 {
+            PluginBackend::Sdk(measure) => measure.max,
+            PluginBackend::WindowsMedia { measure, .. } => measure.max(),
+        }
     }
 
     pub fn update(&mut self) -> (f64, Option<String>) {
+        let (reading, shared, key) = match &mut self.0 {
+            PluginBackend::Sdk(measure) => {
+                let reading = measure.update();
+                (reading, &measure.context.shared, &measure.context.key)
+            }
+            PluginBackend::WindowsMedia {
+                measure,
+                shared,
+                key,
+            } => (measure.update(), &*shared, &*key),
+        };
+        let mut values = shared
+            .values
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(previous) = values.get_mut(key) {
+            previous.clone_from(&reading);
+        } else {
+            values.insert(key.clone(), reading.clone());
+        }
+        reading
+    }
+
+    pub fn execute(&mut self, command: &str) {
+        match &mut self.0 {
+            PluginBackend::Sdk(measure) => measure.execute(command),
+            PluginBackend::WindowsMedia { measure, .. } => measure.execute(command),
+        }
+    }
+}
+
+impl SdkMeasure {
+    fn update(&mut self) -> (f64, Option<String>) {
         // SAFETY: The plugin callbacks and data remain valid until Finalize in Drop.
-        let (value, string) = unsafe {
+        unsafe {
             let value = self.update.map_or(0.0, |update| update(self.data));
             let string = self.get_string.and_then(|get_string| {
                 let text = get_string(self.data);
                 (!text.is_null()).then(|| read_wide(text))
             });
             (value, string)
-        };
-        let mut values = self
-            .context
-            .shared
-            .values
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let reading = (value, string.clone());
-        if let Some(previous) = values.get_mut(&self.context.key) {
-            *previous = reading;
-        } else {
-            values.insert(self.context.key.clone(), reading);
         }
-        (value, string)
     }
 
-    pub fn execute(&mut self, command: &str) {
+    fn execute(&mut self, command: &str) {
         if let Some(execute) = self.execute {
             let wide_command = wide(command);
             // SAFETY: `data` is initialized by the plugin and its command is a borrowed UTF-16 string.
@@ -331,7 +402,7 @@ impl PluginMeasure {
     }
 }
 
-impl Drop for PluginMeasure {
+impl Drop for SdkMeasure {
     fn drop(&mut self) {
         if let Some(finalize) = self.finalize {
             // SAFETY: Finalize runs once while the DLL, SDK tables and context are still live.
