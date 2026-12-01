@@ -168,6 +168,7 @@ struct WindowState {
     alpha: Option<AlphaSurface>,
     opacity: u8,
     hovered: Option<usize>,
+    pressed_button: Option<usize>,
     inside: bool,
     selection: Selection,
     effects: Vec<(SkinEffect, ActionOrigin)>,
@@ -248,6 +249,7 @@ impl Runtime<'_> {
             alpha,
             opacity,
             hovered: None,
+            pressed_button: None,
             inside: false,
             selection: selection.clone(),
             effects: changes
@@ -1091,6 +1093,67 @@ impl WindowState {
         }
     }
 
+    fn button_pointer(&mut self, message: u32, point: (i32, i32)) {
+        if !self.skin.has_buttons {
+            return;
+        }
+        let hit = if matches!(message, WM_MOUSELEAVE | WM_CAPTURECHANGED) {
+            None
+        } else {
+            self.skin.hit_meter(point.0, point.1, |m| {
+                matches!(&m.kind, MeterKind::Image { frame: Some(_), .. })
+            })
+        };
+        if message == WM_LBUTTONDOWN {
+            self.pressed_button = hit;
+        }
+        if matches!(message, WM_LBUTTONUP | WM_CAPTURECHANGED) {
+            self.pressed_button = None;
+        }
+        let mut changed = false;
+        for (i, meter) in self.skin.meters.iter_mut().enumerate() {
+            let MeterKind::Image {
+                frame: Some(frame),
+                image: Some(img),
+                ..
+            } = &mut meter.kind
+            else {
+                continue;
+            };
+            let (w, h) = img.size();
+            let idx = if hit == Some(i) {
+                if self.pressed_button == Some(i) {
+                    1
+                } else if self.pressed_button.is_none() {
+                    2
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let next = if w >= h {
+                let width = w / 3;
+                [idx * width, 0, (idx + 1) * width, h]
+            } else {
+                let height = h / 3;
+                [0, idx * height, w, (idx + 1) * height]
+            };
+            changed |= *frame != next;
+            *frame = next;
+        }
+        if changed
+            && let Err(error) = self.apply_changes(
+                SkinChanges {
+                    drawing_changed: true,
+                    ..Default::default()
+                },
+                ActionOrigin::User,
+            )
+        {
+            self.error = Some(error);
+        }
+    }
     fn mouse_over(&mut self, point: Option<(i32, i32)>) {
         let entering = point.is_some();
         if self.inside != entering {
@@ -1572,6 +1635,14 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(window, message, wparam, lparam);
         }
         let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut WindowState;
+        if !state.is_null()
+            && matches!(
+                message,
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_CAPTURECHANGED
+            )
+        {
+            (*state).button_pointer(message, mouse_point(lparam));
+        }
         match message {
             SNAPSHOT_TRACE if !state.is_null() => {
                 let state = &mut *state;
@@ -2211,17 +2282,53 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
         right: bounds.right.saturating_add(x),
         bottom: bounds.bottom.saturating_add(y),
     };
+    if let Some(gradient) = &meter.background_gradient {
+        crate::shape::draw(
+            dc,
+            &bounds,
+            crate::shape::Outline::Rectangle(0.0),
+            gradient,
+            None,
+        );
+    }
+    let base = |color| {
+        if meter.background_gradient.is_none() {
+            fill(dc, &bounds, color)
+        }
+    };
     match &meter.kind {
+        MeterKind::ImageBar {
+            image,
+            fraction,
+            horizontal,
+            flip,
+            border,
+            tint,
+            background,
+            ..
+        } => {
+            base(*background);
+            crate::image::ImageLayout::draw_bar(
+                image,
+                dc,
+                &bounds,
+                *fraction,
+                *horizontal,
+                *flip,
+                *border,
+                *tint,
+            );
+        }
         MeterKind::Line(graph) => {
-            fill(dc, &bounds, graph.background);
+            base(graph.background);
             graph.draw(dc, &bounds);
         }
         MeterKind::Bitmap(bitmap) => {
-            fill(dc, &bounds, bitmap.background);
+            base(bitmap.background);
             bitmap.draw(dc, &bounds);
         }
         MeterKind::Histogram { graph, background } => {
-            fill(dc, &bounds, *background);
+            base(*background);
             graph.draw(&bounds, |rect, color| fill(dc, &rect, color));
         }
         MeterKind::RoundLine {
@@ -2229,10 +2336,10 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
             fraction,
             background,
         } => {
-            fill(dc, &bounds, *background);
+            base(*background);
             let _ = line.draw(dc, &bounds, *fraction as f32);
         }
-        MeterKind::Box { color } => fill(dc, &bounds, *color),
+        MeterKind::Box { color } => base(*color),
         MeterKind::Shape { layers } => {
             for layer in layers {
                 let r = layer.bounds(meter.x.saturating_add(x), meter.y.saturating_add(y));
@@ -2252,8 +2359,9 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
             frame,
             effects,
             rotation,
+            layout,
         } => {
-            fill(dc, &bounds, *background);
+            base(*background);
             if let Some(image) = image {
                 if let Some(rotation) = rotation {
                     image.draw_rotated(
@@ -2272,7 +2380,13 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
                     right,
                     bottom,
                 });
-                image.draw_effects(dc, &bounds, source, *tint, *effects);
+                if let Some(layout) = layout
+                    && source.is_none()
+                {
+                    layout.draw(image, dc, &bounds, *tint, *effects);
+                } else {
+                    image.draw_effects(dc, &bounds, source, *tint, *effects);
+                }
             }
         }
         MeterKind::Bar {
@@ -2282,7 +2396,7 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
             horizontal,
             flip,
         } => {
-            fill(dc, &bounds, *background);
+            base(*background);
             let bar = crate::shape::filled_bar(bounds, *fraction, *horizontal, *flip);
             fill(dc, &bar, *color);
         }
@@ -2301,7 +2415,7 @@ fn draw_meter(dc: HDC, meter: &Meter, x: i32, y: i32) {
             background,
             ..
         } => {
-            fill(dc, &bounds, *background);
+            base(*background);
             let style = TextStyle {
                 size: *size,
                 color: *color,

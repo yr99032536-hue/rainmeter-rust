@@ -46,6 +46,7 @@ pub struct Skin {
     background_mode: i32,
     pub background_margins: [i32; 4],
     pub meters: Vec<Meter>,
+    pub has_buttons: bool,
     measures: Vec<Measure>,
     conditions: conditions::Conditions,
     variable_formulas: Vec<(usize, String)>,
@@ -179,6 +180,7 @@ pub struct Meter {
     pub width: i32,
     pub height: i32,
     pub kind: MeterKind,
+    pub background_gradient: Option<Paint>,
     pub visible: bool,
     hidden: Option<Vec<TextPiece>>,
     pub container: Option<String>,
@@ -296,6 +298,16 @@ impl Meter {
         reload_image: bool,
     ) -> bool {
         match (&mut self.binding, &mut self.kind) {
+            (
+                _,
+                MeterKind::ImageBar {
+                    measure, fraction, ..
+                },
+            ) => {
+                let old = *fraction;
+                *fraction = measures[*measure].fraction(tick);
+                (old != *fraction) && self.visible
+            }
             (_, MeterKind::Line(graph)) => {
                 graph.update(measures, tick, self.width, self.height) && self.visible
             }
@@ -412,6 +424,16 @@ impl Meter {
 }
 
 pub enum MeterKind {
+    ImageBar {
+        image: Image,
+        measure: usize,
+        fraction: f64,
+        horizontal: bool,
+        flip: bool,
+        border: i32,
+        tint: Color,
+        background: Color,
+    },
     Line(graph::Line),
     Bitmap(bitmap::Bitmap),
     Histogram {
@@ -449,6 +471,7 @@ pub enum MeterKind {
         frame: Option<[i32; 4]>,
         effects: ImageEffects,
         rotation: Option<Rotation>,
+        layout: Option<Box<crate::image::ImageLayout>>,
     },
     Shape {
         layers: Vec<ShapeLayer>,
@@ -860,6 +883,9 @@ impl Skin {
             background_image,
             background_mode,
             background_margins,
+            has_buttons: meters
+                .iter()
+                .any(|m| matches!(m.kind, MeterKind::Image { frame: Some(_), .. })),
             meters,
             plugin_config: measures
                 .iter()
@@ -2906,10 +2932,33 @@ fn parse_meter(
                 binding,
             )
         }
+        "bar" if options.get("barimage").is_some_and(|v| !v.is_empty()) => {
+            let image = Image::load_shared(
+                &skin
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(option(options, "barimage", "")),
+            )?;
+            let (w, h) = image.size();
+            let measure = measure_index(names, option(options, "measurename", ""))?;
+            (
+                w,
+                h,
+                MeterKind::ImageBar {
+                    image,
+                    measure,
+                    fraction: 0.,
+                    horizontal: option(options, "barorientation", "vertical")
+                        .eq_ignore_ascii_case("horizontal"),
+                    flip: integer_option(options, "flip", 0)? != 0,
+                    border: integer_option(options, "barborder", 0)?.max(0),
+                    tint: color_option(options, "imagetint", [255; 4])?,
+                    background,
+                },
+                Binding::Static,
+            )
+        }
         "bar" => {
-            if options.contains_key("barimage") {
-                return Err("BarImage is unsupported".into());
-            }
             let measure = measure_index(names, option(options, "measurename", ""))?;
             let kind = MeterKind::Bar {
                 fraction: 0.0,
@@ -2985,9 +3034,25 @@ fn parse_meter(
                     None
                 }
             };
-            let (native_width, native_height) = image.as_ref().map_or((0, 0), Image::size);
+            let tiled = integer_option(options, "tile", 0)? != 0;
+            let mask = image_path(
+                skin.parent().unwrap_or(Path::new(".")),
+                option(options, "maskimagename", ""),
+            )
+            .map(|p| Image::load_shared(&p))
+            .transpose()?;
+            let mask_size = mask.as_ref().map(Image::size);
+            let layout = crate::image::ImageLayout::new(
+                tiled,
+                integer_option(options, "preserveaspectratio", 0)?,
+                mask,
+                option(options, "scalemargins", ""),
+            )?;
+            let (native_width, native_height) = mask_size
+                .or_else(|| image.as_ref().map(Image::size))
+                .unwrap_or((0, 0));
             let frame = button.then_some({
-                if native_width > native_height {
+                if native_width >= native_height {
                     [0, 0, native_width / 3, native_height]
                 } else {
                     [0, 0, native_width, native_height / 3]
@@ -3004,6 +3069,7 @@ fn parse_meter(
                 tint,
                 background,
                 frame,
+                layout: layout.map(Box::new),
                 rotation: if rotator {
                     Some(Rotation {
                         measure: measure_index(names, option(options, "measurename", ""))?,
@@ -3043,7 +3109,7 @@ fn parse_meter(
             };
             let mut width = integer_option(options, "w", if rotator { 0 } else { image_width })?;
             let mut height = integer_option(options, "h", if rotator { 0 } else { image_height })?;
-            if !rotator && image_width > 0 && image_height > 0 {
+            if !rotator && !tiled && image_width > 0 && image_height > 0 {
                 if options.contains_key("w") && !options.contains_key("h") {
                     height = (f64::from(width) * f64::from(image_height) / f64::from(image_width))
                         .round() as i32;
@@ -3085,6 +3151,15 @@ fn parse_meter(
         width,
         height,
         kind,
+        background_gradient: if options.contains_key("solidcolor2") {
+            let other = color_option(options, "solidcolor2", background)?;
+            (background != other).then_some(Paint::Linear {
+                angle: parse_number(option(options, "gradientangle", "0"))? as f32,
+                stops: vec![(0., background), (1., other)],
+            })
+        } else {
+            None
+        },
         visible,
         hidden: hidden_pieces.filter(|_| option(options, "dynamicvariables", "0") == "1"),
         numeric_options,

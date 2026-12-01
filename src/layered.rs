@@ -77,6 +77,7 @@ impl AlphaSurface {
         let bars_only = skin.background_image.is_none()
             && skin.meters.iter().filter(|m| m.visible).all(|m| {
                 m.container.is_none()
+                    && m.background_gradient.is_none()
                     && matches!(m.kind, MeterKind::Bar { .. } | MeterKind::Box { .. })
             });
         if bars_only && self.render(|dc| crate::shape::draw_bars(dc, skin).is_ok()) {

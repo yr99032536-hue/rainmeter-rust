@@ -16,7 +16,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 // GDI+ PixelFormat32bppARGB: a 32-bit bitmap with straight alpha.
 const ARGB_32: i32 = 0x0026_200A;
 
+#[derive(Clone)]
 pub struct Image(Rc<Bitmap>);
+
+mod layout;
+pub use layout::ImageLayout;
 
 #[derive(Clone, Copy, Default)]
 pub struct ImageEffects {
