@@ -1430,6 +1430,11 @@ pub fn run() -> Result<(), String> {
             )
         })
         .transpose()?;
+    let _query_window = profile_path
+        .as_deref()
+        .zip(root.as_deref())
+        .map(|(profile, skins)| crate::query::QueryWindow::new(profile, skins))
+        .transpose()?;
     let mut administration = administration::Administration::new(profile_path.as_deref());
     if let Some(controller) = &control {
         controller.game_timer(administration.monitor_games());
@@ -1602,15 +1607,23 @@ impl Drop for ComApartment {
     }
 }
 
+pub(crate) fn log_path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join(r"Rainmeter Rust\logs\skin-errors.log"),
+    )
+}
+
 fn log_skin_error(path: &Path, message: &str) {
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(log) = log_path() else {
         return;
     };
-    let dir = PathBuf::from(local).join("Rainmeter Rust").join("logs");
-    if std::fs::create_dir_all(&dir).is_err() {
+    let Some(dir) = log.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let log = dir.join("skin-errors.log");
     if std::fs::metadata(&log).is_ok_and(|m| m.len() >= 512 * 1024) {
         let _ = std::fs::rename(&log, dir.join("skin-errors.previous.log"));
     }

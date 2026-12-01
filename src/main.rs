@@ -21,6 +21,8 @@ mod media_session;
 #[cfg(windows)]
 mod plugins;
 #[cfg(windows)]
+mod query;
+#[cfg(windows)]
 mod settings_watch;
 #[cfg(windows)]
 mod shape;
