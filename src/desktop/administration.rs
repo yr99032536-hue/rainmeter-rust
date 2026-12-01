@@ -434,19 +434,10 @@ fn replace_copy(src: &Path, dst: &Path, preserve: Option<&Path>) -> Result<(), S
     }
     result
 }
-fn fullscreen() -> bool {
-    use windows_sys::Win32::UI::Shell::{
-        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-        SHQueryUserNotificationState,
-    };
-    let mut state = 0;
-    unsafe {
-        SHQueryUserNotificationState(&mut state) >= 0
-            && matches!(
-                state,
-                QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
-            )
-    }
+fn fullscreen()->bool{
+    use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState,QUNS_RUNNING_D3D_FULL_SCREEN};
+    let mut state=0;
+    unsafe{SHQueryUserNotificationState(&mut state)==0 && state==QUNS_RUNNING_D3D_FULL_SCREEN}
 }
 fn running(names: &[String]) -> bool {
     use windows_sys::Win32::{

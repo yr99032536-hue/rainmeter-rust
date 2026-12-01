@@ -11,9 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::Foundation::{HWND, RECT, SYSTEMTIME};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SystemParametersInfoW,
-};
 
 pub(crate) mod actions;
 mod bitmap;
