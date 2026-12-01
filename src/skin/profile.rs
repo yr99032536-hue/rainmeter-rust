@@ -171,6 +171,17 @@ impl Selection {
         config: &str,
         file: Option<&str>,
     ) -> Result<Self, String> {
+        let mut selection = self.clone();
+        selection.path = Self::resolve_file(root, config, file, Some(&self.path))?;
+        Ok(selection)
+    }
+
+    pub fn resolve_file(
+        root: &Path,
+        config: &str,
+        file: Option<&str>,
+        current: Option<&Path>,
+    ) -> Result<PathBuf, String> {
         let folder = exact_config_folder(root, Path::new(config))?;
         let files = read_config_files(&folder)?;
         let path = if let Some(file) = file {
@@ -178,15 +189,16 @@ impl Selection {
                 path.file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case(file))
             })
-        } else if let Some(index) = files.iter().position(|path| path == &self.path) {
+        } else if let Some(index) = files
+            .iter()
+            .position(|path| Some(path.as_path()) == current)
+        {
             files.get((index + 1) % files.len())
         } else {
             files.first()
         }
         .ok_or_else(|| format!("No such skin in {config}"))?;
-        let mut selection = self.clone();
-        selection.path = path.clone();
-        Ok(selection)
+        Ok(path.clone())
     }
 }
 

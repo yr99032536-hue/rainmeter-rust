@@ -399,24 +399,41 @@ impl Administration {
                 trace,
             )?,
             "!editskin" => {
-                let i = rt
-                    .find_target(states, 0, args.first().map(String::as_str))
+                let config = args
                     .first()
-                    .copied()
-                    .ok_or("Skin is not active")?;
+                    .ok_or("!EditSkin needs a skin name when called externally")?;
+                let (path, window) = if let Some(file) = args.get(1) {
+                    (
+                        Selection::resolve_file(
+                            rt.root.ok_or("Missing skin directory")?,
+                            config,
+                            Some(file),
+                            None,
+                        )?,
+                        null_mut(),
+                    )
+                } else {
+                    let i = rt
+                        .find_target(states, 0, Some(config))
+                        .first()
+                        .copied()
+                        .ok_or("Skin is not active")?;
+                    (states[i].selection.path.clone(), states[i].window)
+                };
                 let editor = rt
                     .profile
                     .and_then(|p| read_ini(p, "Rainmeter", "ConfigEditor").ok())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "notepad.exe".to_owned());
+                let editor = if Path::new(&editor).is_file() {
+                    format!(r#""{}""#, editor)
+                } else {
+                    editor
+                };
                 crate::external_open::open(
-                    &format!(
-                        r#""{}" "{}""#,
-                        editor.trim_matches('"'),
-                        states[i].selection.path.display()
-                    ),
-                    &states[i].skin.folder,
-                    states[i].window,
+                    &format!(r#"{} "{}""#, editor, path.display()),
+                    path.parent().ok_or("Skin has no folder")?,
+                    window,
                 )?;
             }
             "!log" => {
