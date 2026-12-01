@@ -11,8 +11,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -33,6 +33,49 @@ type GetString = unsafe extern "system" fn(*mut c_void) -> *const u16;
 type Execute = unsafe extern "system" fn(*mut c_void, *const u16);
 type Finalize = unsafe extern "system" fn(*mut c_void);
 
+static DATA_FILE: OnceLock<PathBuf> = OnceLock::new();
+static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_profile_path(profile: Option<&Path>) -> Result<(), String> {
+    let profile = profile.map(Path::to_owned).unwrap_or_else(|| {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("Rainmeter/Rainmeter.ini")
+    });
+    let path = std::path::absolute(profile)
+        .map_err(|e| e.to_string())?
+        .with_extension("data");
+    let _ = DATA_FILE.set(path);
+    Ok(())
+}
+
+type SwapLegacy = unsafe extern "system" fn(*const MeasureBridge) -> *const MeasureBridge;
+type OldInitialize = unsafe extern "C" fn(HMODULE, *const u16, *const u16, u32) -> u32;
+type OldUpdate = unsafe extern "C" fn(u32) -> u32;
+type OldUpdate2 = unsafe extern "C" fn(u32) -> f64;
+type OldString = unsafe extern "C" fn(u32, u32) -> *const u16;
+type OldExecute = unsafe extern "C" fn(*const u16, u32);
+type OldFinalize = unsafe extern "C" fn(HMODULE, u32);
+
+struct LegacyCallbacks {
+    id: u32,
+    swap: SwapLegacy,
+    update: Option<OldUpdate>,
+    update2: Option<OldUpdate2>,
+    get_string: Option<OldString>,
+    execute: Option<OldExecute>,
+    finalize: Option<OldFinalize>,
+}
+
+impl LegacyCallbacks {
+    fn with_parser<T>(&self, measure: &MeasureBridge, f: impl FnOnce() -> T) -> T {
+        let previous = unsafe { (self.swap)(measure) };
+        let result = f();
+        unsafe { (self.swap)(previous) };
+        result
+    }
+}
 thread_local! {
     static BLUR_IMAGES_PENDING: Cell<bool> = const { Cell::new(false) };
 }
@@ -56,6 +99,7 @@ pub struct PluginHost {
 }
 
 struct HostSkin {
+    path: PathBuf,
     folder: PathBuf,
     name: Vec<u16>,
     settings: Vec<u16>,
@@ -96,6 +140,7 @@ struct SdkMeasure {
     execute: Option<Execute>,
     finalize: Option<Finalize>,
     easy_blur: bool,
+    legacy: Option<LegacyCallbacks>,
     max: f64,
 }
 
@@ -112,9 +157,12 @@ impl PluginHost {
         let shared = Arc::new(HostSkin {
             folder: folder.to_path_buf(),
             name: wide(name),
-            // SDK data writes are redirected away from the installed Rainmeter settings.
+            path: path.clone(),
             settings: wide(
-                std::env::temp_dir().join(format!("rainmeter-rust-{}.data", std::process::id())),
+                DATA_FILE
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| std::env::temp_dir().join("Rainmeter.data")),
             ),
             sections,
             variables,
@@ -228,25 +276,51 @@ impl PluginHost {
         });
         // SAFETY: Rainmeter SDK callback names and x64 signatures are fixed by the SDK.
         unsafe {
-            let initialize: Option<Initialize> = module.function(c"Initialize");
-            let reload: Reload = module.function(c"Reload").ok_or_else(|| {
-                format!("{plugin_name}: missing modern Rainmeter SDK Reload export")
-            })?;
-            let update: Option<Update> = module.function(c"Update");
-            let get_string: Option<GetString> = module.function(c"GetString");
-            if update.is_none() && get_string.is_none() {
-                return Err(format!(
-                    "{plugin_name}: both Update and GetString exports are missing"
-                ));
-            }
-            let execute = module.function(c"ExecuteBang");
-            let finalize = module.function(c"Finalize");
-            let mut data = null_mut();
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let reload: Option<Reload> = module.function(c"Reload");
             let mut max = max;
-            if let Some(initialize) = initialize {
-                initialize(&mut data, &*measure_bridge);
-            }
-            reload(data, &*measure_bridge, &mut max);
+            let mut data = id as usize as *mut c_void;
+            let (update, get_string, execute, finalize, legacy) = if let Some(reload) = reload {
+                if let Some(initialize) = module.function::<Initialize>(c"Initialize") {
+                    initialize(&mut data, &*measure_bridge);
+                }
+                reload(data, &*measure_bridge, &mut max);
+                (
+                    module.function::<Update>(c"Update"),
+                    module.function::<GetString>(c"GetString"),
+                    module.function::<Execute>(c"ExecuteBang"),
+                    module.function::<Finalize>(c"Finalize"),
+                    None,
+                )
+            } else {
+                let legacy = LegacyCallbacks {
+                    id,
+                    swap: bridge_library
+                        .function(c"RmRustSwapLegacyMeasure")
+                        .ok_or("Legacy plugin bridge entry missing")?,
+                    update: module.function(c"Update"),
+                    update2: module.function(c"Update2"),
+                    get_string: module.function(c"GetString"),
+                    execute: module.function(c"ExecuteBang"),
+                    finalize: module.function(c"Finalize"),
+                };
+                let initialize = module.function::<OldInitialize>(c"Initialize");
+                if initialize.is_none()
+                    && legacy.update.is_none()
+                    && legacy.update2.is_none()
+                    && legacy.get_string.is_none()
+                    && legacy.execute.is_none()
+                {
+                    return Err(format!("{plugin_name}: DLL has no Rainmeter entry points"));
+                }
+                if let Some(initialize) = initialize {
+                    let ini = wide(&self.shared.path);
+                    max = legacy.with_parser(&measure_bridge, || {
+                        initialize(module.0, ini.as_ptr(), context.name.as_ptr(), id)
+                    }) as f64;
+                }
+                (None, None, None, None, Some(legacy))
+            };
             let easy_blur = filename.as_os_str().eq_ignore_ascii_case("EasyBlur.dll");
             if easy_blur {
                 BLUR_IMAGES_PENDING.set(true);
@@ -264,6 +338,7 @@ impl PluginHost {
                     execute,
                     finalize,
                     easy_blur,
+                    legacy,
                     max,
                 },
             )))))
@@ -317,6 +392,12 @@ impl PluginHost {
                 "{} is not the compatible Rainmeter Rust SDK bridge",
                 dll.display()
             ));
+        }
+        unsafe {
+            let set = module
+                .function::<unsafe extern "system" fn(*const u16, usize)>(c"RmRustSetSettingsFile")
+                .ok_or("SDK settings-file entry missing")?;
+            set(self.shared.settings.as_ptr(), self.shared.settings.len());
         }
         *cached = Some(Rc::clone(&module));
         Ok(module)
@@ -381,6 +462,20 @@ impl SdkMeasure {
     fn update(&mut self) -> (f64, Option<String>) {
         // SAFETY: The plugin callbacks and data remain valid until Finalize in Drop.
         unsafe {
+            if let Some(legacy) = &self.legacy {
+                return legacy.with_parser(&self._measure_bridge, || {
+                    let value = if let Some(update) = legacy.update {
+                        update(legacy.id) as f64
+                    } else {
+                        legacy.update2.map_or(0., |f| f(legacy.id))
+                    };
+                    let text = legacy.get_string.and_then(|f| {
+                        let p = f(legacy.id, 0);
+                        (!p.is_null()).then(|| read_wide(p))
+                    });
+                    (value, text)
+                });
+            }
             let value = self.update.map_or(0.0, |update| update(self.data));
             let string = self.get_string.and_then(|get_string| {
                 let text = get_string(self.data);
@@ -391,7 +486,14 @@ impl SdkMeasure {
     }
 
     fn execute(&mut self, command: &str) {
-        if let Some(execute) = self.execute {
+        if let Some(legacy) = &self.legacy {
+            if let Some(execute) = legacy.execute {
+                let command = wide(command);
+                legacy.with_parser(&self._measure_bridge, || unsafe {
+                    execute(command.as_ptr(), legacy.id)
+                });
+            }
+        } else if let Some(execute) = self.execute {
             let wide_command = wide(command);
             // SAFETY: `data` is initialized by the plugin and its command is a borrowed UTF-16 string.
             unsafe { execute(self.data, wide_command.as_ptr()) };
@@ -404,7 +506,13 @@ impl SdkMeasure {
 
 impl Drop for SdkMeasure {
     fn drop(&mut self) {
-        if let Some(finalize) = self.finalize {
+        if let Some(legacy) = &self.legacy {
+            if let Some(finalize) = legacy.finalize {
+                legacy.with_parser(&self._measure_bridge, || unsafe {
+                    finalize(self._plugin.0, legacy.id)
+                });
+            }
+        } else if let Some(finalize) = self.finalize {
             // SAFETY: Finalize runs once while the DLL, SDK tables and context are still live.
             unsafe { finalize(self.data) };
         }

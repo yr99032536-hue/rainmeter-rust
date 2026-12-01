@@ -11,7 +11,33 @@
 mod abi;
 
 use abi::{MeasureBridge, SkinBridge};
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::OnceLock;
+
+static SETTINGS_FILE: OnceLock<Vec<u16>> = OnceLock::new();
+thread_local! {
+    static LEGACY_MEASURE: Cell<*const MeasureBridge> = const { Cell::new(std::ptr::null()) };
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RmRustSetSettingsFile(path: *const u16, len: usize) {
+    SETTINGS_FILE.get_or_init(|| unsafe { std::slice::from_raw_parts(path, len).to_vec() });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RmRustSwapLegacyMeasure(rm: *const MeasureBridge) -> *const MeasureBridge {
+    LEGACY_MEASURE.replace(rm)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ReadConfigString(
+    section: *const u16,
+    option: *const u16,
+    default: *const u16,
+) -> *const u16 {
+    unsafe { RmReadStringFromSection(LEGACY_MEASURE.get(), section, option, default, 0) }
+}
+
 use std::io::Write;
 use std::ptr::null;
 
@@ -98,6 +124,11 @@ pub unsafe extern "system" fn RmPathToAbsolute(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn RmGet(rm: *const MeasureBridge, kind: i32) -> *const c_void {
+    if kind == 2
+        && let Some(file) = SETTINGS_FILE.get()
+    {
+        return file.as_ptr().cast();
+    }
     // SAFETY: The plugin received `rm` from the running host.
     unsafe {
         rm.as_ref()
@@ -131,13 +162,15 @@ pub unsafe extern "C" fn LSLog(level: i32, _unused: *const u16, message: *const 
     1
 }
 
-/// On Windows x64 the optional C varargs follow the three parameters already supplied in registers.
-/// Preserve the format text even when the Rust bridge cannot decode its optional values.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C" { fn rm_format_log(rm: *mut c_void, level: i32, format: *const u16, ...); }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[unsafe(naked)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn RmLogF(rm: *mut c_void, level: i32, format: *const u16) {
-    // SAFETY: The same incoming SDK pointers are valid for the duration of this call.
-    unsafe { RmLog(rm.cast(), level, format) };
+pub unsafe extern "C" fn RmLogF(_rm: *mut c_void, _level: i32, _format: *const u16) {
+    // Forward Windows x64 variadic registers and stack arguments intact.
+    core::arch::naked_asm!("jmp {}", sym rm_format_log);
 }
 
 unsafe fn log(message: *const u16) {

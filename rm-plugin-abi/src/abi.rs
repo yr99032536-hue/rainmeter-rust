@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 
-pub const BRIDGE_VERSION: u32 = 1;
+pub const BRIDGE_VERSION: u32 = 2;
 
 #[repr(C)]
 pub struct MeasureBridge {

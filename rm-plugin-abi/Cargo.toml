@@ -8,3 +8,6 @@ publish = false
 [lib]
 name = "Rainmeter"
 crate-type = ["cdylib"]
+
+[build-dependencies]
+cc = "1"
