@@ -1,5 +1,6 @@
 mod extra;
 mod player;
+pub(crate) mod stats;
 mod wifi;
 use super::{Options, integer_option, option, parse_number};
 use std::{
@@ -102,9 +103,7 @@ impl NativeMeasure {
             }
             "registry" => Source::Registry(super::registry::Registry::parse(options)?),
             "netin" | "netout" | "nettotal" => {
-                if flag("cumulative", 0)? {
-                    return Err("persistent cumulative network statistics are unsupported".into());
-                }
+                let cumulative = flag("cumulative", 0)?;
                 let bits = flag("usebits", 0)?;
                 let speed_key = format!("{kind}speed");
                 let bits_per_second = parse_number(option(
@@ -113,6 +112,7 @@ impl NativeMeasure {
                     option(options, &speed_key, "0"),
                 ))?;
                 Source::Network(Network {
+                    cumulative,
                     direction: match kind {
                         "netin" => Direction::In,
                         "netout" => Direction::Out,
@@ -321,6 +321,7 @@ enum Direction {
 }
 
 struct Network {
+    cumulative: bool,
     direction: Direction,
     interface: String,
     bits: bool,
@@ -347,6 +348,8 @@ impl Network {
         let rows = unsafe {
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
         };
+        let mut cumulative = 0u64;
+        let mut selected_luids = Vec::new();
         for row in rows {
             let matches = match selected {
                 Some(0) => {
@@ -360,7 +363,11 @@ impl Network {
                 }),
             };
             if matches {
-                identity ^= unsafe { row.InterfaceLuid.Value };
+                let luid = unsafe { row.InterfaceLuid.Value };
+                identity ^= luid;
+                if self.cumulative {
+                    selected_luids.push(luid);
+                }
                 let value = match self.direction {
                     Direction::In => row.InOctets,
                     Direction::Out => row.OutOctets,
@@ -369,12 +376,16 @@ impl Network {
                 octets = octets.saturating_add(value);
             }
         }
+        if self.cumulative {
+            cumulative = stats::update(rows, &selected_luids, &self.direction);
+        }
         unsafe { FreeMibTable(table.cast()) };
         let previous = self.previous.replace((identity, octets));
         let delta = previous
             .filter(|(old_id, _)| *old_id == identity)
             .map_or(0, |(_, old_octets)| octets.saturating_sub(old_octets));
-        let value = delta as f64 * if self.bits { 8.0 } else { 1.0 };
+        let value = (if self.cumulative { cumulative } else { delta }) as f64
+            * if self.bits { 8.0 } else { 1.0 };
         self.observed_max = self.observed_max.max(value);
         Some((value, Some(self.max.unwrap_or(self.observed_max))))
     }

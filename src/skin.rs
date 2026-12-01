@@ -30,6 +30,7 @@ pub(crate) mod profile;
 mod registry;
 mod script;
 
+pub(crate) use native::stats::{network_stats_profile, reset_network_stats};
 pub use profile::{Profile, Selection};
 
 type Color = [u8; 4];

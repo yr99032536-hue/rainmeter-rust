@@ -1075,6 +1075,7 @@ pub fn run() -> Result<(), String> {
         }
     }
     crate::plugins::set_profile_path(options.profile.as_deref())?;
+    let _net_stats = crate::skin::network_stats_profile(options.profile.as_deref());
     let mut trace = options
         .trace
         .map(File::create_new)
