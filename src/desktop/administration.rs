@@ -1,3 +1,7 @@
+#![allow(
+    clippy::vec_box,
+    reason = "Win32 window procedures retain each boxed WindowState address"
+)]
 use super::*;
 use crate::controller::{self, Controller, Event};
 

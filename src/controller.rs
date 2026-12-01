@@ -72,7 +72,7 @@ pub fn default_profile() -> Result<PathBuf, String> {
     if portable.is_file() {
         return Ok(portable);
     }
-    Ok(roaming_profile()?)
+    roaming_profile()
 }
 fn roaming_profile() -> Result<PathBuf, String> {
     Ok(
@@ -261,7 +261,7 @@ unsafe extern "system" fn control_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if data.dwData != 1
                     || data.lpData.is_null()
                     || !(2..=131072).contains(&n)
-                    || n % 2 != 0
+                    || !n.is_multiple_of(2)
                 {
                     return 0;
                 }
@@ -426,16 +426,13 @@ pub fn manage(
                 return;
             }
             MANAGER.set(h);
-            child(h, w!("STATIC"), "Installed skins", 0, 12, 10, 360, 20, 0);
+            child(h, w!("STATIC"), "Installed skins", 0, (12, 10, 360, 20), 0);
             child(
                 h,
                 w!("LISTBOX"),
                 "",
                 WS_BORDER | WS_VSCROLL | LBS_NOTIFY as u32,
-                12,
-                35,
-                600,
-                224,
+                (12, 35, 600, 224),
                 LIST,
             );
             child(
@@ -443,10 +440,7 @@ pub fn manage(
                 w!("BUTTON"),
                 "Load / unload",
                 0,
-                12,
-                265,
-                132,
-                30,
+                (12, 265, 132, 30),
                 TOGGLE,
             );
             child(
@@ -454,49 +448,37 @@ pub fn manage(
                 w!("BUTTON"),
                 "Refresh all",
                 0,
-                154,
-                265,
-                120,
-                30,
+                (154, 265, 120, 30),
                 REFRESH,
             );
-            child(h, w!("BUTTON"), "Diagnostics", 0, 286, 265, 120, 30, INFO);
+            child(h, w!("BUTTON"), "Diagnostics", 0, (286, 265, 120, 30), INFO);
             child(
                 h,
                 w!("BUTTON"),
                 "Install package...",
                 0,
-                426,
-                265,
-                182,
-                30,
+                (426, 265, 182, 30),
                 INSTALL,
             );
-            child(h, w!("STATIC"), "Layout name", 0, 12, 312, 110, 23, 0);
+            child(h, w!("STATIC"), "Layout name", 0, (12, 312, 110, 23), 0);
             child(
                 h,
                 w!("COMBOBOX"),
                 "",
                 CBS_DROPDOWN as u32 | WS_VSCROLL,
-                128,
-                307,
-                248,
-                140,
+                (128, 307, 248, 140),
                 NAME,
             );
-            child(h, w!("BUTTON"), "Load layout", 0, 385, 305, 108, 30, LOAD);
-            child(h, w!("BUTTON"), "Save layout", 0, 502, 305, 110, 30, SAVE);
-            child(h, w!("BUTTON"), "", 0, 12, 358, 246, 30, GAME);
-            child(h, w!("BUTTON"), "", 0, 268, 358, 344, 30, AUTO);
+            child(h, w!("BUTTON"), "Load layout", 0, (385, 305, 108, 30), LOAD);
+            child(h, w!("BUTTON"), "Save layout", 0, (502, 305, 110, 30), SAVE);
+            child(h, w!("BUTTON"), "", 0, (12, 358, 246, 30), GAME);
+            child(h, w!("BUTTON"), "", 0, (268, 358, 344, 30), AUTO);
             child(
                 h,
                 w!("STATIC"),
                 "Game processes (use | between names)",
                 0,
-                12,
-                402,
-                285,
-                20,
+                (12, 402, 285, 20),
                 0,
             );
             child(
@@ -504,10 +486,7 @@ pub fn manage(
                 w!("EDIT"),
                 "",
                 WS_BORDER | ES_AUTOHSCROLL as u32,
-                304,
-                399,
-                308,
-                24,
+                (304, 399, 308, 24),
                 PROCESSES,
             );
             child(
@@ -515,10 +494,7 @@ pub fn manage(
                 w!("STATIC"),
                 "On start: layout (blank unloads skins)",
                 0,
-                12,
-                433,
-                285,
-                23,
+                (12, 433, 285, 23),
                 0,
             );
             child(
@@ -526,10 +502,7 @@ pub fn manage(
                 w!("EDIT"),
                 "",
                 WS_BORDER | ES_AUTOHSCROLL as u32,
-                304,
-                430,
-                308,
-                24,
+                (304, 430, 308, 24),
                 START_LAYOUT,
             );
             child(
@@ -537,10 +510,7 @@ pub fn manage(
                 w!("STATIC"),
                 "On stop: layout (blank restores)",
                 0,
-                12,
-                464,
-                285,
-                23,
+                (12, 464, 285, 23),
                 0,
             );
             child(
@@ -548,10 +518,7 @@ pub fn manage(
                 w!("EDIT"),
                 "",
                 WS_BORDER | ES_AUTOHSCROLL as u32,
-                304,
-                461,
-                308,
-                24,
+                (304, 461, 308, 24),
                 STOP_LAYOUT,
             );
             child(
@@ -559,10 +526,7 @@ pub fn manage(
                 w!("BUTTON"),
                 "Save game settings",
                 0,
-                416,
-                496,
-                196,
-                30,
+                (416, 496, 196, 30),
                 APPLY_GAME,
             );
         }
@@ -623,12 +587,10 @@ unsafe fn child(
     class: *const u16,
     title: &str,
     style: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    bounds: (i32, i32, i32, i32),
     id: usize,
 ) {
+    let (x, y, w, h) = bounds;
     unsafe {
         let hwnd = CreateWindowExW(
             0,
@@ -751,10 +713,7 @@ pub fn diagnostics(text: &str) -> Result<(), String> {
                 windows_sys::core::w!("EDIT"),
                 "",
                 ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL | WS_HSCROLL,
-                0,
-                0,
-                720,
-                500,
+                (0, 0, 720, 500),
                 1,
             );
             h

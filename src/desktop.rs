@@ -1029,17 +1029,19 @@ impl WindowState {
         self.fade = None;
         unsafe {
             KillTimer(self.window, FADE_TIMER);
-            if animate && from != to && self.skin.fade_duration > 0 {
-                if let Some(alpha) = &self.alpha {
-                    let _ = alpha.submit(self.window, from);
-                    if SetTimer(self.window, FADE_TIMER, 15, None) != 0 {
-                        self.fade = Some(Fade {
-                            start: std::time::Instant::now(),
-                            from,
-                            to,
-                        });
-                        return;
-                    }
+            if animate
+                && from != to
+                && self.skin.fade_duration > 0
+                && let Some(alpha) = &self.alpha
+            {
+                let _ = alpha.submit(self.window, from);
+                if SetTimer(self.window, FADE_TIMER, 15, None) != 0 {
+                    self.fade = Some(Fade {
+                        start: std::time::Instant::now(),
+                        from,
+                        to,
+                    });
+                    return;
                 }
             }
             if let Some(alpha) = &self.alpha {

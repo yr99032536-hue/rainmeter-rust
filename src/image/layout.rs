@@ -261,7 +261,12 @@ fn masked(image: &Image, mask: &Image, view: (i32, i32)) -> Result<Image, String
             unsafe {
                 let row = std::slice::from_raw_parts_mut(pixels.row(y), w as usize * 4);
                 let mask_row = std::slice::from_raw_parts(alpha.row(y), w as usize * 4);
-                for (p, m) in row.chunks_exact_mut(4).zip(mask_row.chunks_exact(4)) {
+                for (p, m) in row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask_row.as_chunks::<4>().0)
+                {
                     p[3] = ((p[3] as u16 * m[3] as u16 + 127) / 255) as u8;
                 }
             }

@@ -557,9 +557,11 @@ impl Skin {
     fn ensure_option_table(&mut self) {
         if self.script_templates.is_none() {
             let root = self.variables.get("skinspath").map(Path::new);
-            if let Ok((sections, _, _, _)) =
-                super::ini::read_with_variables(&self.source_path, root, self.variables.as_ref().clone())
-            {
+            if let Ok((sections, _, _, _)) = super::ini::read_with_variables(
+                &self.source_path,
+                root,
+                self.variables.as_ref().clone(),
+            ) {
                 let names = self
                     .measures
                     .iter()

@@ -1163,10 +1163,12 @@ impl Skin {
     }
 
     pub fn set_screen_position(&mut self, x: i32, y: i32) {
-        let vars=std::sync::Arc::make_mut(&mut self.variables);
-        vars.insert("currentconfigx".into(),x.to_string());
-        vars.insert("currentconfigy".into(),y.to_string());
-        if let Some(entry)=&self.legacy_skin{entry.sync(&self.variables);}
+        let vars = std::sync::Arc::make_mut(&mut self.variables);
+        vars.insert("currentconfigx".into(), x.to_string());
+        vars.insert("currentconfigy".into(), y.to_string());
+        if let Some(entry) = &self.legacy_skin {
+            entry.sync(&self.variables);
+        }
     }
     pub fn refresh_actions(&mut self) -> SkinChanges {
         self.apply_actions(&self.refresh.clone(), 0)
