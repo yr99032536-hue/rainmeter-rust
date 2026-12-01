@@ -16,6 +16,7 @@ pub(crate) mod actions;
 mod bitmap;
 mod blur;
 mod clock;
+mod combine;
 mod conditions;
 mod dynamic;
 mod formula;
@@ -3228,13 +3229,7 @@ fn parse_meter(
             )
         }
         "shape" => {
-            let mut layers = vec![read_shape(options, option(options, "shape", ""))?];
-            for i in 2.. {
-                let Some(raw) = options.get(&format!("shape{i}")) else {
-                    break;
-                };
-                layers.push(read_shape(options, raw)?);
-            }
+            let layers = combine::layers(options)?;
             let mut right = 0;
             let mut bottom = 0;
             for layer in &layers {

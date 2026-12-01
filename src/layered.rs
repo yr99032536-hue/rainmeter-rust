@@ -427,6 +427,43 @@ mod tests {
     }
 
     #[test]
+    fn shape_boolean_operations_draw_the_result_in_the_parent_style() {
+        for (operator, expected) in [
+            ("Union", [true, true, true]),
+            ("Intersect", [false, true, false]),
+            ("Xor", [true, false, true]),
+            ("Exclude", [true, false, false]),
+        ] {
+            let skin=Skin::from_ini(&format!("[Layer]\nMeter=Shape\nW=22\nH=15\nShape=Rectangle 1,1,12,12 | Fill Color 255,0,0 | StrokeWidth 0\nShape2=Rectangle 8,1,12,12 | Fill Color 0,0,255 | StrokeWidth 0\nShape3=Combine Shape | {operator} Shape2")).unwrap();
+            let mut surface = AlphaSurface::new(skin.width, skin.height).unwrap();
+            surface.render_skin(&skin);
+            let pixels = surface.black.pixels();
+            for (x, filled) in [4, 10, 17].into_iter().zip(expected) {
+                assert_eq!(
+                    pixels[6 * 22 + x],
+                    if filled { [0, 0, 255, 255] } else { [0; 4] },
+                    "{operator} at {x}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn combined_curves_support_forward_shape_references_and_a_second_combination() {
+        let skin=Skin::from_ini("[Layer]\nMeter=Shape\nW=26\nH=22\nShape=Combine Shape2 | Exclude Shape3\nShape2=Ellipse 10,10,9 | Fill Color 255,0,0 | StrokeWidth 0\nShape3=Ellipse 10,10,3\nShape4=Combine Shape | Union Shape5 | Offset 2,0\nShape5=Rectangle 17,9,6,2").unwrap();
+        let mut surface = AlphaSurface::new(26, 22).unwrap();
+        surface.render_skin(&skin);
+        let p = surface.black.pixels();
+        for (x, y, color) in [
+            (12, 10, [0; 4]),
+            (7, 10, [0, 0, 255, 255]),
+            (22, 10, [0, 0, 255, 255]),
+            (1, 1, [0; 4]),
+        ] {
+            assert_eq!(p[y * 26 + x], color, "({x},{y})");
+        }
+    }
+
+    #[test]
     fn clock_hand_rotates_about_meter_center_and_keeps_its_image_offset() {
         let path = std::env::temp_dir().join(format!("rr-rotator-{}.bmp", std::process::id()));
         crate::image::test_pixel_bitmap(&path);
