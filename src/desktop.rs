@@ -486,7 +486,14 @@ impl Runtime<'_> {
             }
             SkinEffect::Open(command) => {
                 crate::external_open::open(&command, &states[index].skin.folder, source)?;
-                if trace.is_some(){record_profile(trace,"opened",&selection,"Windows accepted the external action")?;}
+                if trace.is_some() {
+                    record_profile(
+                        trace,
+                        "opened",
+                        &selection,
+                        "Windows accepted the external action",
+                    )?;
+                }
             }
             SkinEffect::Menu(custom) if input => {
                 let items: Vec<_> = states[index]
@@ -1277,6 +1284,22 @@ impl WindowState {
 }
 
 pub fn run() -> Result<(), String> {
+    if let Some(package) = std::env::args_os().nth(1).map(PathBuf::from)
+        && package
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rmskin"))
+    {
+        let exe = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("SkinInstaller.exe");
+        std::process::Command::new(exe)
+            .arg(package)
+            .arg("--profile")
+            .arg(crate::controller::default_profile()?)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     if crate::controller::send_if_command()? {
         return Ok(());
     }
@@ -2155,20 +2178,47 @@ fn set_clipboard(window: HWND, text: &str) -> Result<(), String> {
     }
 }
 
-fn popup(window: HWND, selection: &Selection, items: &[(String, String)], custom: bool) -> Option<String> {
-    let on_off=|active:bool| if active {"0"}else{"1"};
-    let standard=vec![
-        ("Refresh skin".to_owned(),"!Refresh".to_owned()),
-        ("Edit skin".into(),"!EditSkin".into()),
-        ("Close skin".into(),"!DeactivateConfig".into()),
-        ("Manage skins and layouts".into(),"!Manage".into()),
-        ("Information".into(),"!About".into()),
-        (format!("Draggable {}",if selection.draggable{"(on)"}else{"(off)"}),format!("!Draggable {}",on_off(selection.draggable))),
-        (format!("Click through {}",if selection.click_through{"(on)"}else{"(off)"}),format!("!ClickThrough {}",on_off(selection.click_through))),
-        ("Snap to edges".into(),format!("!SnapEdges {}",on_off(selection.snap_edges))),
-        ("Keep on screen".into(),format!("!KeepOnScreen {}",on_off(selection.keep_on_screen))),
+fn popup(
+    window: HWND,
+    selection: &Selection,
+    items: &[(String, String)],
+    custom: bool,
+) -> Option<String> {
+    let on_off = |active: bool| if active { "0" } else { "1" };
+    let standard = vec![
+        ("Refresh skin".to_owned(), "!Refresh".to_owned()),
+        ("Edit skin".into(), "!EditSkin".into()),
+        ("Close skin".into(), "!DeactivateConfig".into()),
+        ("Manage skins and layouts".into(), "!Manage".into()),
+        ("Information".into(), "!About".into()),
+        (
+            format!(
+                "Draggable {}",
+                if selection.draggable { "(on)" } else { "(off)" }
+            ),
+            format!("!Draggable {}", on_off(selection.draggable)),
+        ),
+        (
+            format!(
+                "Click through {}",
+                if selection.click_through {
+                    "(on)"
+                } else {
+                    "(off)"
+                }
+            ),
+            format!("!ClickThrough {}", on_off(selection.click_through)),
+        ),
+        (
+            "Snap to edges".into(),
+            format!("!SnapEdges {}", on_off(selection.snap_edges)),
+        ),
+        (
+            "Keep on screen".into(),
+            format!("!KeepOnScreen {}", on_off(selection.keep_on_screen)),
+        ),
     ];
-    let mut commands=standard;
+    let mut commands = standard;
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -2187,17 +2237,34 @@ fn popup(window: HWND, selection: &Selection, items: &[(String, String)], custom
             for (index, (title, _)) in commands.iter().enumerate() {
                 AppendMenuW(menu, MF_STRING, index + 1, wide(title).as_ptr());
             }
-            for (name,entries) in [
-                ("Position",vec![("On desktop","!ZPos -2"),("Bottom","!ZPos -1"),("Normal","!ZPos 0"),("Top","!ZPos 1"),("Stay topmost","!ZPos 2")]),
-                ("Opacity",vec![("100%","!SetTransparency 255"),("75%","!SetTransparency 191"),("50%","!SetTransparency 128"),("25%","!SetTransparency 64")]),
-            ]{
-                let sub=CreatePopupMenu();
-                if !sub.is_null(){
-                    for (title,action) in entries{
-                        commands.push((title.into(),action.into()));
-                        AppendMenuW(sub,MF_STRING,commands.len(),wide(title).as_ptr());
+            for (name, entries) in [
+                (
+                    "Position",
+                    vec![
+                        ("On desktop", "!ZPos -2"),
+                        ("Bottom", "!ZPos -1"),
+                        ("Normal", "!ZPos 0"),
+                        ("Top", "!ZPos 1"),
+                        ("Stay topmost", "!ZPos 2"),
+                    ],
+                ),
+                (
+                    "Opacity",
+                    vec![
+                        ("100%", "!SetTransparency 255"),
+                        ("75%", "!SetTransparency 191"),
+                        ("50%", "!SetTransparency 128"),
+                        ("25%", "!SetTransparency 64"),
+                    ],
+                ),
+            ] {
+                let sub = CreatePopupMenu();
+                if !sub.is_null() {
+                    for (title, action) in entries {
+                        commands.push((title.into(), action.into()));
+                        AppendMenuW(sub, MF_STRING, commands.len(), wide(title).as_ptr());
                     }
-                    AppendMenuW(menu,MF_POPUP,sub as usize,wide(name).as_ptr());
+                    AppendMenuW(menu, MF_POPUP, sub as usize, wide(name).as_ptr());
                 }
             }
         }

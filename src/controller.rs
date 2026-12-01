@@ -25,6 +25,11 @@ const SAVE: usize = 105;
 const GAME: usize = 106;
 const INFO: usize = 107;
 const AUTO: usize = 108;
+const INSTALL: usize = 109;
+const PROCESSES: usize = 110;
+const START_LAYOUT: usize = 111;
+const STOP_LAYOUT: usize = 112;
+const APPLY_GAME: usize = 113;
 
 thread_local! {
     static CONTROL: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -39,6 +44,8 @@ pub enum Event {
     Save(String),
     ToggleGame,
     ToggleAuto,
+    GameSettings(String, String, String),
+    Install,
     CheckGame,
 }
 
@@ -381,7 +388,14 @@ pub fn list_configs(root: &Path) -> Vec<(String, String)> {
     files.sort_by_cached_key(|(c, f)| (c.to_lowercase(), f.to_lowercase()));
     files
 }
-pub fn manage(root: &Path, settings: &Path, active: &[PathBuf], game: bool, auto: bool) {
+pub fn manage(
+    root: &Path,
+    settings: &Path,
+    active: &[PathBuf],
+    game: bool,
+    auto: bool,
+    game_settings: [&str; 3],
+) {
     let files = list_configs(root);
     let mut layouts: Vec<_> = std::fs::read_dir(settings.join("Layouts"))
         .into_iter()
@@ -402,7 +416,7 @@ pub fn manage(root: &Path, settings: &Path, active: &[PathBuf], game: bool, auto
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 650,
-                480,
+                592,
                 null_mut(),
                 null_mut(),
                 GetModuleHandleW(null()),
@@ -447,6 +461,17 @@ pub fn manage(root: &Path, settings: &Path, active: &[PathBuf], game: bool, auto
                 REFRESH,
             );
             child(h, w!("BUTTON"), "Diagnostics", 0, 286, 265, 120, 30, INFO);
+            child(
+                h,
+                w!("BUTTON"),
+                "Install package...",
+                0,
+                426,
+                265,
+                182,
+                30,
+                INSTALL,
+            );
             child(h, w!("STATIC"), "Layout name", 0, 12, 312, 110, 23, 0);
             child(
                 h,
@@ -463,6 +488,89 @@ pub fn manage(root: &Path, settings: &Path, active: &[PathBuf], game: bool, auto
             child(h, w!("BUTTON"), "Save layout", 0, 502, 305, 110, 30, SAVE);
             child(h, w!("BUTTON"), "", 0, 12, 358, 246, 30, GAME);
             child(h, w!("BUTTON"), "", 0, 268, 358, 344, 30, AUTO);
+            child(
+                h,
+                w!("STATIC"),
+                "Game processes (use | between names)",
+                0,
+                12,
+                402,
+                285,
+                20,
+                0,
+            );
+            child(
+                h,
+                w!("EDIT"),
+                "",
+                WS_BORDER | ES_AUTOHSCROLL as u32,
+                304,
+                399,
+                308,
+                24,
+                PROCESSES,
+            );
+            child(
+                h,
+                w!("STATIC"),
+                "On start: layout (blank unloads skins)",
+                0,
+                12,
+                433,
+                285,
+                23,
+                0,
+            );
+            child(
+                h,
+                w!("EDIT"),
+                "",
+                WS_BORDER | ES_AUTOHSCROLL as u32,
+                304,
+                430,
+                308,
+                24,
+                START_LAYOUT,
+            );
+            child(
+                h,
+                w!("STATIC"),
+                "On stop: layout (blank restores)",
+                0,
+                12,
+                464,
+                285,
+                23,
+                0,
+            );
+            child(
+                h,
+                w!("EDIT"),
+                "",
+                WS_BORDER | ES_AUTOHSCROLL as u32,
+                304,
+                461,
+                308,
+                24,
+                STOP_LAYOUT,
+            );
+            child(
+                h,
+                w!("BUTTON"),
+                "Save game settings",
+                0,
+                416,
+                496,
+                196,
+                30,
+                APPLY_GAME,
+            );
+        }
+        for (id, value) in [PROCESSES, START_LAYOUT, STOP_LAYOUT]
+            .into_iter()
+            .zip(game_settings)
+        {
+            SetWindowTextW(GetDlgItem(h, id as i32), wide(value).as_ptr());
         }
         let list = GetDlgItem(h, LIST as i32);
         let combo = GetDlgItem(h, NAME as i32);
@@ -564,6 +672,23 @@ unsafe extern "system" fn manager_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             REFRESH => enqueue(Event::Application("!refreshapp".into(), vec![])),
+            APPLY_GAME => {
+                let value = |id| {
+                    let mut buf = vec![0u16; 2048];
+                    let n = GetWindowTextW(
+                        GetDlgItem(h, id as i32),
+                        buf.as_mut_ptr(),
+                        buf.len() as i32,
+                    );
+                    String::from_utf16_lossy(&buf[..n as usize])
+                };
+                enqueue(Event::GameSettings(
+                    value(PROCESSES),
+                    value(START_LAYOUT),
+                    value(STOP_LAYOUT),
+                ));
+            }
+            INSTALL => enqueue(Event::Install),
             INFO => enqueue(Event::Application("!about".into(), vec![])),
             GAME => enqueue(Event::ToggleGame),
             AUTO => enqueue(Event::ToggleAuto),

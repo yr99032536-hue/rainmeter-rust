@@ -14,6 +14,46 @@ struct GameOptions {
     stop: String,
 }
 impl GameOptions {
+    fn write(&self, profile: &Path) -> Result<(), String> {
+        let path = profile.with_file_name("Rainmeter.data");
+        let full = if self.full { "1" } else { "0" };
+        let mode = if self.processes.is_empty() { "0" } else { "1" };
+        let list = self.processes.join("|");
+        let input = format!("{}{}{}{}{}", self.start, self.stop, full, mode, list);
+        let hash = input
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .fold(0xcbf29ce484222325u64, |n, b| {
+                (n ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+            .wrapping_add(527)
+            .to_string();
+        let mut entries = Vec::new();
+        for (key, val) in [
+            ("star", self.start.as_str()),
+            ("stop", self.stop.as_str()),
+            ("full", full),
+            ("mode", mode),
+            ("list", list.as_str()),
+        ] {
+            entries.extend(wide(format!(
+                "{key}{hash}={}",
+                if val.is_empty() { &hash } else { val }
+            )));
+        }
+        entries.push(0);
+        unsafe {
+            if windows_sys::Win32::System::WindowsProgramming::WritePrivateProfileSectionW(
+                windows_sys::core::w!("GameMode_v1"),
+                entries.as_ptr(),
+                wide(path).as_ptr(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error().to_string());
+            }
+        }
+        Ok(())
+    }
     fn read(profile: &Path) -> Self {
         let Some(dir) = profile.parent() else {
             return Self::default();
@@ -65,13 +105,7 @@ impl GameOptions {
 }
 impl Administration {
     pub(super) fn new(profile: Option<&Path>) -> Self {
-        let mut options = profile.map(GameOptions::read).unwrap_or_default();
-        if let Some(p) = profile
-            && let Ok(value) = read_ini(p, "RainmeterRust", "FullScreenGameMode")
-            && !value.is_empty()
-        {
-            options.full = value == "1";
-        }
+        let options = profile.map(GameOptions::read).unwrap_or_default();
         Self {
             game: false,
             manual: false,
@@ -88,7 +122,18 @@ impl Administration {
                 .filter(|s| !s.window.is_null())
                 .map(|s| s.selection.path.clone())
                 .collect::<Vec<_>>();
-            controller::manage(root, dir, &active, self.game, self.options.full);
+            controller::manage(
+                root,
+                dir,
+                &active,
+                self.game,
+                self.options.full,
+                [
+                    &self.options.processes.join("|"),
+                    &self.options.start,
+                    &self.options.stop,
+                ],
+            );
         }
     }
     pub(super) fn handle(
@@ -114,6 +159,19 @@ impl Administration {
                 }
             }
             Event::Application(verb, args) => self.application(&verb, &args, rt, states, trace)?,
+            Event::Install => {
+                let bin = std::env::current_exe()
+                    .map_err(|e| e.to_string())?
+                    .with_file_name("SkinInstaller.exe");
+                let mut command = std::process::Command::new(bin);
+                if let Some(p) = rt.profile {
+                    command.arg("--profile").arg(p);
+                }
+                if let Some(p) = rt.root {
+                    command.arg("--skins-root").arg(p);
+                }
+                command.spawn().map_err(|e| e.to_string())?;
+            }
             Event::Save(name) => {
                 let p = rt.profile.ok_or("Saving a layout requires a profile")?;
                 let path = layout_path(p, &name)?;
@@ -150,15 +208,35 @@ impl Administration {
                 }
                 self.manager(rt, states);
             }
+            Event::GameSettings(processes, start, stop) => {
+                let profile = rt.profile.ok_or("Missing profile")?;
+                for name in [&start, &stop] {
+                    if !name.is_empty() && !layout_path(profile, name)?.is_file() {
+                        return Err(format!("Unknown layout {name}"));
+                    }
+                }
+                let options = GameOptions {
+                    full: self.options.full,
+                    processes: processes
+                        .split('|')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_lowercase)
+                        .collect(),
+                    start,
+                    stop,
+                };
+                options.write(profile)?;
+                self.options = options;
+                if let Some(c) = control {
+                    c.game_timer(self.monitor_games());
+                }
+                controller::enqueue(Event::CheckGame);
+            }
             Event::ToggleAuto => {
                 self.options.full = !self.options.full;
                 if let Some(profile) = rt.profile {
-                    write_ini(
-                        profile,
-                        "RainmeterRust",
-                        "FullScreenGameMode",
-                        if self.options.full { "1" } else { "0" },
-                    )?;
+                    self.options.write(profile)?;
                 }
                 if let Some(c) = control {
                     c.game_timer(self.monitor_games());
@@ -183,7 +261,11 @@ impl Administration {
                             load_layout(rt, states, &self.options.start, trace)?;
                         }
                     } else if self.options.stop.is_empty() {
-                        reload_profile(rt, states, trace)?;
+                        if self.options.start.is_empty() {
+                            reload_profile(rt, states, trace)?;
+                        } else {
+                            load_layout(rt, states, "@Backup", trace)?;
+                        }
                     } else {
                         load_layout(rt, states, &self.options.stop, trace)?;
                     }
@@ -434,10 +516,14 @@ fn replace_copy(src: &Path, dst: &Path, preserve: Option<&Path>) -> Result<(), S
     }
     result
 }
-fn fullscreen()->bool{
-    use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState,QUNS_RUNNING_D3D_FULL_SCREEN};
-    let mut state=0;
-    unsafe{SHQueryUserNotificationState(&mut state)==0 && state==QUNS_RUNNING_D3D_FULL_SCREEN}
+fn fullscreen() -> bool {
+    use windows_sys::Win32::UI::Shell::{
+        QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
+    let mut state = 0;
+    unsafe {
+        SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN
+    }
 }
 fn running(names: &[String]) -> bool {
     use windows_sys::Win32::{
