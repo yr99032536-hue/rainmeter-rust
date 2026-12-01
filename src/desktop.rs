@@ -720,17 +720,14 @@ impl Runtime<'_> {
                 } else {
                     states[index].skin.folder.join(values[3..].join(" "))
                 };
-                let canonical = std::fs::canonicalize(&path)
-                    .or_else(|error| {
-                        if error.kind() != io::ErrorKind::NotFound {
-                            return Err(error);
-                        }
-                        let (Some(parent), Some(file)) = (path.parent(), path.file_name()) else {
-                            return Err(error);
-                        };
-                        std::fs::canonicalize(parent).map(|parent| parent.join(file))
-                    })
-                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                if path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(format!("!WriteKeyValue: Invalid path {}", path.display()));
+                }
+                let canonical =
+                    std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let within_root = self
                     .root
                     .and_then(|root| std::fs::canonicalize(root).ok())
@@ -742,13 +739,20 @@ impl Runtime<'_> {
                     .and_then(Path::parent)
                     .and_then(|p| std::fs::canonicalize(p).ok())
                     .is_some_and(|p| canonical.starts_with(p));
-                if (within_root || within_settings || current_file)
-                    && path.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("ini") || ext.eq_ignore_ascii_case("inc")
-                    })
-                {
-                    write_ini(&canonical, &values[0], &values[1], &values[2])?;
+                if !(within_root || within_settings || current_file) {
+                    return Err(format!(
+                        "!WriteKeyValue: Outside skin and settings directories: {}",
+                        path.display()
+                    ));
                 }
+                let info = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
+                if !info.is_file() || info.permissions().readonly() {
+                    return Err(format!(
+                        "!WriteKeyValue: File is not writable: {}",
+                        path.display()
+                    ));
+                }
+                write_ini(&canonical, &values[0], &values[1], &values[2])?;
             }
         }
         Ok(())
