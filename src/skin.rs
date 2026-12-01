@@ -23,7 +23,7 @@ mod formula;
 mod histogram;
 mod ini;
 mod native;
-mod profile;
+pub(crate) mod profile;
 mod registry;
 mod script;
 
@@ -52,6 +52,8 @@ pub struct Skin {
     plugins: Option<PluginHost>,
     plugin_options: Vec<(String, Options)>,
     refresh: String,
+    pub lifecycle: Lifecycle,
+    pub fade_duration: u32,
     pub folder: PathBuf,
     pub groups: Vec<String>,
     pub drag_groups: Vec<String>,
@@ -81,8 +83,22 @@ pub enum SkinEffect {
     Open(String),
     Application(String, Vec<String>),
     Menu(bool),
-    GroupFade(String),
-    Show,
+    Route {
+        command: Vec<String>,
+        target: String,
+        group: bool,
+    },
+    Visibility {
+        show: Option<bool>,
+        fade: bool,
+    },
+    Move(i32, i32),
+    Placement {
+        position: Option<(String, String)>,
+        anchor: Option<(String, String)>,
+    },
+    WindowFlag(&'static str, i32),
+    Clipboard(String),
     ZPosition(i32),
     Refresh(Option<String>),
     RefreshGroup(String),
@@ -96,6 +112,15 @@ pub enum SkinEffect {
     WriteKey(Vec<String>),
 }
 
+#[derive(Default)]
+pub struct Lifecycle {
+    pub close: String,
+    pub focus: String,
+    pub unfocus: String,
+    pub wake: String,
+    update: String,
+}
+
 pub struct DelayedActions(Vec<actions::Command>);
 
 pub struct MenuEntry {
@@ -103,54 +128,9 @@ pub struct MenuEntry {
     pub action: String,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum MouseAction {
-    Left,
-    Double,
-    Right,
-    Middle,
-    Enter,
-    Leave,
-    WheelUp,
-    WheelDown,
-}
-
-#[derive(Default)]
-struct MouseActions {
-    actions: [String; 8],
-    hand: Option<bool>,
-}
-
-impl MouseActions {
-    fn read(options: &Options) -> Self {
-        Self {
-            actions: [
-                "leftmouseupaction",
-                "leftmousedoubleclickaction",
-                "rightmouseupaction",
-                "middlemouseupaction",
-                "mouseoveraction",
-                "mouseleaveaction",
-                "mousescrollupaction",
-                "mousescrolldownaction",
-            ]
-            .map(|name| {
-                let key = if name == "leftmouseupaction" && !options.contains_key(name) {
-                    "buttoncommand"
-                } else {
-                    name
-                };
-                option(options, key, "").to_owned()
-            }),
-            hand: options.get("mouseactioncursor").map(|option| option != "0"),
-        }
-    }
-
-    fn get(&self, event: MouseAction) -> Option<&str> {
-        let action = self.actions[event as usize].as_str();
-        (!action.is_empty()).then_some(action)
-    }
-}
+mod mouse;
+pub use mouse::MouseAction;
+use mouse::MouseActions;
 
 struct Tooltip {
     title: Vec<TextPiece>,
@@ -572,6 +552,7 @@ struct Measure {
     max_explicit: bool,
     invert: bool,
     disabled: bool,
+    paused: bool,
     divider: i32,
     substitutions: Vec<Substitution>,
     dynamic_string: Option<Vec<TextPiece>>,
@@ -890,6 +871,14 @@ impl Skin {
             plugins: None,
             plugin_options,
             refresh: option(&settings, "onrefreshaction", "").into(),
+            lifecycle: Lifecycle {
+                close: option(&settings, "oncloseaction", "").into(),
+                focus: option(&settings, "onfocusaction", "").into(),
+                unfocus: option(&settings, "onunfocusaction", "").into(),
+                wake: option(&settings, "onwakeaction", "").into(),
+                update: option(&settings, "onupdateaction", "").into(),
+            },
+            fade_duration: integer_option(&settings, "fadeduration", 250)?.max(0) as u32,
             groups: groups(&settings, "group"),
             drag_groups: groups(&settings, "draggroup"),
             settings_files: HashMap::new(),
@@ -1164,18 +1153,24 @@ impl Skin {
             .or(self.mouse.get(event))
     }
 
-    pub fn mouse_hand(&self, x: i32, y: i32) -> bool {
-        let event = MouseAction::Left;
-        let default = self.mouse.hand.unwrap_or(true);
-        self.hit_meter(x, y, |meter| {
-            meter.mouse.get(event).is_some() || meter.mouse.get(MouseAction::Double).is_some()
-        })
-        .map_or(
-            default
-                && (self.mouse.get(event).is_some()
-                    || self.mouse.get(MouseAction::Double).is_some()),
-            |index| self.meters[index].mouse.hand.unwrap_or(default),
-        )
+    pub fn cursor_name(&self, x: i32, y: i32) -> &str {
+        let local = self
+            .hit_meter(x, y, |m| m.mouse.has_click())
+            .map(|i| &self.meters[i].mouse);
+        if local.is_none() && !self.mouse.has_click() {
+            return "arrow";
+        }
+        if !local
+            .and_then(|m| m.hand)
+            .or(self.mouse.hand)
+            .unwrap_or(true)
+        {
+            return "arrow";
+        }
+        local
+            .and_then(|m| m.cursor.as_deref())
+            .or(self.mouse.cursor.as_deref())
+            .unwrap_or("hand")
     }
 
     pub fn hover_target(&self, x: i32, y: i32) -> Option<usize> {
@@ -1216,6 +1211,10 @@ impl Skin {
         changes
     }
 
+    pub fn dispatch_bang(&mut self, command: Vec<String>, tick: u64) -> SkinChanges {
+        self.resume_actions(DelayedActions(vec![actions::Command::Bang(command)]), tick)
+    }
+
     fn apply_commands(&mut self, commands: Vec<actions::Command>, tick: u64) -> SkinChanges {
         let mut changes = SkinChanges::default();
         let mut position_changed = false;
@@ -1246,6 +1245,10 @@ impl Skin {
             } else {
                 arguments
             };
+            if let Some(route) = actions::route(&command, arguments) {
+                changes.effects.push(route);
+                continue;
+            }
             match (command.as_str(), arguments) {
                 (
                     "!manage" | "!about" | "!traymenu" | "!loadlayout" | "!refreshapp" | "!quit"
@@ -1276,7 +1279,13 @@ impl Skin {
                     | "!togglemeasure"
                     | "!togglemeasuregroup"
                     | "!updatemeasure"
-                    | "!updatemeasuregroup",
+                    | "!updatemeasuregroup"
+                    | "!pausemeasure"
+                    | "!unpausemeasure"
+                    | "!togglepausemeasure"
+                    | "!pausemeasuregroup"
+                    | "!unpausemeasuregroup"
+                    | "!togglepausemeasuregroup",
                     [target, ..],
                 ) => {
                     let is_group = command.ends_with("group");
@@ -1294,6 +1303,12 @@ impl Skin {
                             if !self.window.is_null() {
                                 self.sample_one(index, tick, &clock::local(), true, &mut changes);
                             }
+                        } else if command.contains("pause") {
+                            m.paused = if command.starts_with("!toggle") {
+                                !m.paused
+                            } else {
+                                command.starts_with("!pause")
+                            };
                         } else {
                             m.disabled = if command.starts_with("!toggle") {
                                 !m.disabled
@@ -1319,14 +1334,69 @@ impl Skin {
                         self.script_variable_changed(&key);
                     }
                 }
-                ("!settransparency", [value, ..]) => changes.opacity = value.parse::<u8>().ok(),
+                ("!settransparency", [value, ..]) => {
+                    changes.opacity = parse_number(value).ok().map(|n| n.clamp(0.0, 255.0) as u8)
+                }
                 ("!skinmenu", _) => changes.effects.push(SkinEffect::Menu(false)),
                 ("!skincustommenu", _) => changes.effects.push(SkinEffect::Menu(true)),
-                ("!togglefadegroup", [group, ..]) => {
-                    changes.effects.push(SkinEffect::GroupFade(group.clone()))
+                ("!hide" | "!hidefade" | "!show" | "!showfade" | "!toggle" | "!togglefade", []) => {
+                    let show = if command.starts_with("!show") {
+                        Some(true)
+                    } else if command.starts_with("!hide") {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    changes.effects.push(SkinEffect::Visibility {
+                        show,
+                        fade: command.ends_with("fade"),
+                    });
                 }
-                ("!show" | "!showfade", []) => changes.effects.push(SkinEffect::Show),
-                ("!zpos", [position, ..]) => {
+                ("!setclip", [text, ..]) => changes
+                    .effects
+                    .push(SkinEffect::Clipboard(self.action_value(text, tick))),
+                ("!fadeduration", [ms]) => {
+                    if let Ok(value) = parse_number(ms) {
+                        self.fade_duration = value.max(0.0) as u32;
+                    }
+                }
+                ("!move", [x, y]) => {
+                    if let (Ok(x), Ok(y)) = (parse_number(x), parse_number(y)) {
+                        changes.effects.push(SkinEffect::Move(x as i32, y as i32));
+                    }
+                }
+                ("!setanchor", [x, y]) => changes.effects.push(SkinEffect::Placement {
+                    position: None,
+                    anchor: Some((x.clone(), y.clone())),
+                }),
+                ("!setwindowposition", [x, y, rest @ ..]) if rest.is_empty() || rest.len() == 2 => {
+                    changes.effects.push(SkinEffect::Placement {
+                        position: Some((x.clone(), y.clone())),
+                        anchor: rest
+                            .first()
+                            .zip(rest.get(1))
+                            .map(|(x, y)| (x.clone(), y.clone())),
+                    })
+                }
+                (
+                    "!clickthrough" | "!draggable" | "!snapedges" | "!keeponscreen"
+                    | "!autoselectscreen",
+                    [value],
+                ) => {
+                    if let Ok(value) = parse_number(value) {
+                        let key = match command.as_str() {
+                            "!clickthrough" => "ClickThrough",
+                            "!draggable" => "Draggable",
+                            "!snapedges" => "SnapEdges",
+                            "!keeponscreen" => "KeepOnScreen",
+                            _ => "AutoSelectScreen",
+                        };
+                        changes
+                            .effects
+                            .push(SkinEffect::WindowFlag(key, value as i32));
+                    }
+                }
+                ("!zpos" | "!changezpos", [position, ..]) => {
                     if let Ok(position) = position.parse() {
                         changes.effects.push(SkinEffect::ZPosition(position));
                     }
@@ -1363,16 +1433,21 @@ impl Skin {
                     changes.effects.push(SkinEffect::Update);
                 }
                 ("!redraw", _) => changes.drawing_changed = true,
-                ("!updatemeter", [name, ..]) => {
+                ("!updatemeter" | "!updatemetergroup", [name, ..]) => {
                     for meter in &mut self.meters {
-                        if name == "*" || meter.name.eq_ignore_ascii_case(name) {
+                        if if command.ends_with("group") {
+                            meter.groups.iter().any(|g| g.eq_ignore_ascii_case(name))
+                        } else {
+                            name == "*" || meter.name.eq_ignore_ascii_case(name)
+                        } {
                             changes.drawing_changed |=
                                 meter.update(&self.measures, tick, &mut self.binding_buffer, true);
                         }
                     }
                 }
                 (
-                    "!showmeter" | "!hidemeter" | "!showmetergroup" | "!hidemetergroup",
+                    "!showmeter" | "!hidemeter" | "!showmetergroup" | "!hidemetergroup"
+                    | "!togglemeter" | "!togglemetergroup",
                     [target, ..],
                 ) => {
                     for meter in self.meters.iter_mut().filter(|meter| {
@@ -1382,15 +1457,96 @@ impl Skin {
                                 .iter()
                                 .any(|name| name.eq_ignore_ascii_case(target))
                         } else {
-                            meter.name.eq_ignore_ascii_case(target)
+                            target == "*" || meter.name.eq_ignore_ascii_case(target)
                         }
                     }) {
-                        let visible = command.starts_with("!show");
+                        let visible = if command.starts_with("!toggle") {
+                            !meter.visible
+                        } else {
+                            command.starts_with("!show")
+                        };
                         changes.drawing_changed |= meter.visible != visible;
                         meter.visible = visible;
                         // Rainmeter also overwrites Hidden in the skin's option table.
                         meter.hidden = None;
                     }
+                }
+                ("!movemeter", [x, y, name]) => {
+                    if let (Some(meter), Ok(x), Ok(y)) = (
+                        self.meters
+                            .iter_mut()
+                            .find(|m| m.name.eq_ignore_ascii_case(name)),
+                        parse_number(x),
+                        parse_number(y),
+                    ) {
+                        meter.position = [
+                            MeterPosition::Absolute(x as i32),
+                            MeterPosition::Absolute(y as i32),
+                        ];
+                        position_changed = true;
+                    }
+                }
+                (
+                    "!disablemouseaction"
+                    | "!clearmouseaction"
+                    | "!enablemouseaction"
+                    | "!togglemouseaction"
+                    | "!disablemouseactiongroup"
+                    | "!clearmouseactiongroup"
+                    | "!enablemouseactiongroup"
+                    | "!togglemouseactiongroup",
+                    [a, b],
+                ) => {
+                    let group = command.ends_with("group");
+                    let (target, events) = if group { (b, a) } else { (a, b) };
+                    if target.eq_ignore_ascii_case("rainmeter") {
+                        self.mouse.change(&command, events);
+                    } else {
+                        for m in &mut self.meters {
+                            if (!group && (target == "*" || m.name.eq_ignore_ascii_case(target)))
+                                || (group
+                                    && m.groups.iter().any(|g| g.eq_ignore_ascii_case(target)))
+                            {
+                                m.mouse.change(&command, events);
+                            }
+                        }
+                    }
+                }
+                ("!setoptiongroup", [group, key, value]) => {
+                    let names: Vec<_> = self
+                        .meters
+                        .iter()
+                        .map(|m| (&m.name, &m.groups))
+                        .chain(self.measures.iter().map(|m| (&m.name, &m.groups)))
+                        .filter(|(_, groups)| groups.iter().any(|g| g.eq_ignore_ascii_case(group)))
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    for name in names {
+                        let next = self.apply_commands(
+                            vec![actions::Command::Bang(vec![
+                                "!setoption".into(),
+                                name,
+                                key.clone(),
+                                value.clone(),
+                            ])],
+                            tick,
+                        );
+                        changes.drawing_changed |= next.drawing_changed;
+                        changes.effects.extend(next.effects);
+                    }
+                }
+                ("!pluginbang", [request]) => {
+                    let (measure, value) = request.split_once(' ').unwrap_or((request, ""));
+                    let next = self.apply_commands(
+                        vec![actions::Command::Bang(vec![
+                            "!commandmeasure".into(),
+                            measure.to_owned(),
+                            value.trim_start().to_owned(),
+                        ])],
+                        tick,
+                    );
+                    changes.drawing_changed |= next.drawing_changed;
+                    changes.effects.extend(next.effects);
                 }
                 ("!commandmeasure", [measure, value, ..]) => {
                     if let Some(index) = self
@@ -1622,7 +1778,7 @@ impl Skin {
         force: bool,
         changes: &mut SkinChanges,
     ) {
-        if !self.updating_measures.is_empty() && self.updating_measures.contains(&index) {
+        if self.measures[index].paused || self.updating_measures.contains(&index) {
             return;
         }
         let due = if force {
@@ -1788,6 +1944,9 @@ impl Skin {
         }
         if let Some(plugins) = &self.plugins {
             commands.extend(plugins.drain_commands());
+        }
+        if !self.window.is_null() && !self.lifecycle.update.is_empty() {
+            commands.push(self.lifecycle.update.clone());
         }
         for command in commands {
             let command_changes = self.apply_actions(&command, tick);
@@ -2378,6 +2537,7 @@ fn parse_measure(
         max_explicit: max.is_some(),
         invert: option(options, "invertmeasure", "0") == "1",
         disabled: option(options, "disabled", "0") == "1",
+        paused: option(options, "paused", "0") == "1",
         divider,
         substitutions: parse_substitutions(
             option(options, "substitute", ""),

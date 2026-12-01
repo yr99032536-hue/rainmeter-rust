@@ -14,6 +14,8 @@ pub struct Selection {
     pub x: i32,
     pub y: i32,
     pub z: i32,
+    pub placement: Placement,
+    pub auto_select_screen: bool,
     pub alpha: u8,
     pub click_through: bool,
     pub draggable: bool,
@@ -67,6 +69,20 @@ impl Profile {
                 Err(error) => errors.push(format!("[{}] {error}", section.name)),
             }
         }
+        selections.sort_by_key(|selection| {
+            let name = selection
+                .path
+                .parent()
+                .and_then(|dir| dir.strip_prefix(&root).ok())
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            sections
+                .iter()
+                .find(|section| section.name == name)
+                .and_then(|s| s.options.get("loadorder"))
+                .and_then(|order| order.parse::<i32>().ok())
+                .unwrap_or(0)
+        });
         Ok(Self {
             root,
             selections,
@@ -82,10 +98,14 @@ impl Selection {
         options: &super::Options,
         default_position: (i32, i32),
     ) -> Result<Self, String> {
+        let placement = Placement::read(options, default_position)?;
+        let (x, y) = placement.resolve((0, 0));
         Ok(Self {
             path,
-            x: coordinate_or(options, "windowx", default_position.0)?,
-            y: coordinate_or(options, "windowy", default_position.1)?,
+            x,
+            y,
+            placement,
+            auto_select_screen: option(options, "autoselectscreen", "0") != "0",
             z: coordinate_or(options, "alwaysontop", 0)?,
             alpha: coordinate_or(options, "alphavalue", 255)?.clamp(0, 255) as u8,
             click_through: option(options, "clickthrough", "0") == "1",
@@ -198,4 +218,183 @@ fn coordinate_or(options: &super::Options, key: &str, default: i32) -> Result<i3
     options.get(key).map_or(Ok(default), |value| {
         value.parse().map_err(|_| format!("invalid {key}={value}"))
     })
+}
+
+#[derive(Clone, Copy, Default)]
+struct Coordinate {
+    value: f64,
+    percent: bool,
+    from_end: bool,
+    monitor: Option<usize>,
+}
+
+impl Coordinate {
+    fn parse(value: &str, horizontal: bool) -> Result<Self, String> {
+        let (raw, monitor) = if let Some((left, index)) = value.trim().rsplit_once('@') {
+            (
+                left,
+                Some(
+                    index
+                        .parse()
+                        .map_err(|_| format!("invalid monitor in {value}"))?,
+                ),
+            )
+        } else {
+            (value.trim(), None)
+        };
+        let end = if horizontal { 'r' } else { 'b' };
+        let numeric = raw.trim_end_matches(|ch: char| ch == '%' || ch.to_ascii_lowercase() == end);
+        let suffix = &raw[numeric.len()..];
+        let amount =
+            super::parse_number(numeric).map_err(|_| format!("invalid coordinate {value}"))?;
+        Ok(Self {
+            value: amount,
+            percent: suffix.contains('%'),
+            from_end: suffix.to_ascii_lowercase().contains(end),
+            monitor,
+        })
+    }
+
+    fn pixels(self, extent: i32) -> i32 {
+        let value = if self.percent {
+            self.value * f64::from(extent) / 100.0
+        } else {
+            self.value
+        } as i32;
+        if self.from_end {
+            extent.saturating_sub(value)
+        } else {
+            value
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Placement {
+    window: [Coordinate; 2],
+    anchor: [Coordinate; 2],
+}
+
+impl Placement {
+    pub fn pixels(x: i32, y: i32) -> Self {
+        Self {
+            window: [x, y].map(|v| Coordinate {
+                value: f64::from(v),
+                ..Coordinate::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    fn read(options: &super::Options, default: (i32, i32)) -> Result<Self, String> {
+        let mut placement = Self::pixels(default.0, default.1);
+        for (i, (pos, anchor)) in [("windowx", "anchorx"), ("windowy", "anchory")]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(s) = options.get(pos) {
+                placement.window[i] = Coordinate::parse(s, i == 0)?;
+            }
+            if let Some(s) = options.get(anchor) {
+                placement.anchor[i] = Coordinate::parse(s, i == 0)?;
+            }
+        }
+        Ok(placement)
+    }
+    pub fn set(
+        &mut self,
+        pos: Option<(&str, &str)>,
+        anchor: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        let mut next = self.clone();
+        if let Some((x, y)) = pos {
+            next.window = [Coordinate::parse(x, true)?, Coordinate::parse(y, false)?];
+        }
+        if let Some((x, y)) = anchor {
+            next.anchor = [Coordinate::parse(x, true)?, Coordinate::parse(y, false)?];
+        }
+        *self = next;
+        Ok(())
+    }
+    pub fn resolve(&self, size: (i32, i32)) -> (i32, i32) {
+        use windows_sys::Win32::{
+            Foundation::{BOOL, LPARAM, RECT},
+            Graphics::Gdi::*,
+            UI::WindowsAndMessaging::*,
+        };
+        unsafe extern "system" fn enumerate(
+            h: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let entries = unsafe { &mut *(data as *mut Vec<(usize, RECT)>) };
+            let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(h, &mut info.monitorInfo) } != 0 {
+                let end = info
+                    .szDevice
+                    .iter()
+                    .position(|&v| v == 0)
+                    .unwrap_or(info.szDevice.len());
+                let name = String::from_utf16_lossy(&info.szDevice[..end]);
+                let index = name
+                    .trim_start_matches(r"\\.\DISPLAY")
+                    .parse()
+                    .unwrap_or(entries.len() + 1);
+                entries.push((index, info.monitorInfo.rcMonitor));
+            }
+            1
+        }
+        let mut monitors = Vec::<(usize, RECT)>::new();
+        if self
+            .window
+            .iter()
+            .any(|c| c.monitor.is_some_and(|idx| idx > 0))
+        {
+            unsafe {
+                EnumDisplayMonitors(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    Some(enumerate),
+                    &mut monitors as *mut _ as isize,
+                );
+            }
+        }
+        let pixels = |i: usize| {
+            let pos = self.window[i];
+            let selected = pos.monitor.or(self.window[1 - i].monitor);
+            let horizontal = i == 0;
+            let (origin, extent) = match selected {
+                Some(0) => unsafe {
+                    if horizontal {
+                        (
+                            GetSystemMetrics(SM_XVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        )
+                    } else {
+                        (
+                            GetSystemMetrics(SM_YVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                        )
+                    }
+                },
+                Some(n) if monitors.iter().any(|(id, _)| *id == n) => {
+                    let rect = monitors.iter().find(|(id, _)| *id == n).unwrap().1;
+                    if horizontal {
+                        (rect.left, rect.right - rect.left)
+                    } else {
+                        (rect.top, rect.bottom - rect.top)
+                    }
+                }
+                _ => (0, unsafe {
+                    GetSystemMetrics(if horizontal { SM_CXSCREEN } else { SM_CYSCREEN })
+                }),
+            };
+            origin
+                .saturating_add(pos.pixels(extent))
+                .saturating_sub(self.anchor[i].pixels(if horizontal { size.0 } else { size.1 }))
+        };
+        (pixels(0), pixels(1))
+    }
 }

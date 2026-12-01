@@ -48,6 +48,107 @@ pub(crate) fn commands(action: &str) -> Vec<Command> {
     commands
 }
 
+pub(super) fn route(verb: &str, args: &[String]) -> Option<super::SkinEffect> {
+    let (base, group) = match verb.strip_suffix("group") {
+        Some(
+            base @ ("!refresh" | "!update" | "!redraw" | "!hide" | "!show" | "!toggle"
+            | "!hidefade" | "!showfade" | "!togglefade" | "!zpos" | "!clickthrough"
+            | "!draggable" | "!snapedges" | "!fadeduration" | "!keeponscreen"
+            | "!autoselectscreen" | "!settransparency" | "!setvariable"
+            | "!deactivateconfig"),
+        ) => (base, true),
+        Some(
+            "!disablemouseactionskin"
+            | "!clearmouseactionskin"
+            | "!enablemouseactionskin"
+            | "!togglemouseactionskin",
+        ) if args.len() == 2 => {
+            return Some(super::SkinEffect::Route {
+                command: vec![
+                    verb.trim_end_matches("skingroup").to_owned(),
+                    "Rainmeter".into(),
+                    args[0].clone(),
+                ],
+                target: args[1].clone(),
+                group: true,
+            });
+        }
+        _ => (verb, false),
+    };
+    let count = match base {
+        "!hide" | "!show" | "!toggle" | "!hidefade" | "!showfade" | "!togglefade" | "!redraw"
+        | "!update" | "!skincustommenu" | "!skinmenu" | "!refresh" | "!deactivateconfig" => 0,
+        "!fadeduration"
+        | "!hidemeter"
+        | "!showmeter"
+        | "!togglemeter"
+        | "!updatemeter"
+        | "!disablemeasure"
+        | "!enablemeasure"
+        | "!togglemeasure"
+        | "!pausemeasure"
+        | "!unpausemeasure"
+        | "!togglepausemeasure"
+        | "!updatemeasure"
+        | "!pluginbang"
+        | "!zpos"
+        | "!changezpos"
+        | "!clickthrough"
+        | "!draggable"
+        | "!snapedges"
+        | "!keeponscreen"
+        | "!autoselectscreen"
+        | "!settransparency"
+        | "!hidemetergroup"
+        | "!showmetergroup"
+        | "!togglemetergroup"
+        | "!updatemetergroup"
+        | "!disablemeasuregroup"
+        | "!enablemeasuregroup"
+        | "!togglemeasuregroup"
+        | "!pausemeasuregroup"
+        | "!unpausemeasuregroup"
+        | "!togglepausemeasuregroup"
+        | "!updatemeasuregroup" => 1,
+        "!move"
+        | "!setanchor"
+        | "!setvariable"
+        | "!commandmeasure"
+        | "!disablemouseaction"
+        | "!enablemouseaction"
+        | "!togglemouseaction"
+        | "!clearmouseaction"
+        | "!disablemouseactiongroup"
+        | "!enablemouseactiongroup"
+        | "!togglemouseactiongroup"
+        | "!clearmouseactiongroup" => 2,
+        "!setoption" | "!setoptiongroup"
+            if args.get(2).is_some_and(|value| value.ends_with(',')) =>
+        {
+            return None;
+        }
+        "!movemeter" | "!setoption" | "!setoptiongroup" => 3,
+        "!setwindowposition" => {
+            if args.len() >= 4 {
+                4
+            } else {
+                2
+            }
+        }
+        _ => return None,
+    };
+    if args.len() != count + 1 || (!group && matches!(base, "!refresh" | "!deactivateconfig")) {
+        return None;
+    }
+    let mut command = vec![base.to_owned()];
+    command.extend_from_slice(&args[..count]);
+    Some(super::SkinEffect::Route {
+        command,
+        target: args[count].clone(),
+        group,
+    })
+}
+
 fn command(command: &str) -> Command {
     if command.starts_with('!') {
         Command::Bang(arguments(command))

@@ -213,11 +213,14 @@ impl Runtime<'_> {
     fn add(
         &self,
         states: &mut Vec<Box<WindowState>>,
-        selection: Selection,
+        mut selection: Selection,
         mut skin: Skin,
         trace: Option<File>,
         profile_trace: &mut Option<File>,
     ) -> Result<(), String> {
+        if self.using_profile {
+            (selection.x, selection.y) = selection.placement.resolve((skin.width, skin.height));
+        }
         let changes = skin.refresh_actions();
         let opacity = changes.opacity.unwrap_or(selection.alpha);
         let size = (skin.width, skin.height);
@@ -325,6 +328,8 @@ impl Runtime<'_> {
                         effect,
                         SkinEffect::Open(_)
                             | SkinEffect::WriteKey(_)
+                            | SkinEffect::Route { .. }
+                            | SkinEffect::Clipboard(_)
                             | SkinEffect::Refresh(Some(_))
                             | SkinEffect::RefreshGroup(_)
                             | SkinEffect::Activate { .. }
@@ -484,23 +489,111 @@ impl Runtime<'_> {
                 states[index].selection.z = z;
                 set_order(source, z);
             }
-            SkinEffect::Show => show_fade(&mut states[index], true, false),
-            SkinEffect::GroupFade(group) => {
-                for state in states.iter_mut().filter(|state| {
-                    !state.window.is_null()
-                        && state
-                            .skin
-                            .groups
-                            .iter()
-                            .any(|item| item.eq_ignore_ascii_case(&group))
-                }) {
-                    let showing = state
-                        .fade
-                        .as_ref()
-                        .map_or(state.fade_hidden, |fade| !fade.showing);
-                    show_fade(state, showing, true);
+            SkinEffect::Route {
+                command,
+                target,
+                group,
+            } => {
+                let targets = if group {
+                    states
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, state)| {
+                            !state.window.is_null()
+                                && state
+                                    .skin
+                                    .groups
+                                    .iter()
+                                    .any(|g| g.eq_ignore_ascii_case(&target))
+                        })
+                        .map(|(i, _)| i)
+                        .collect()
+                } else {
+                    self.find_target(states, index, Some(&target))
+                };
+                for target in targets {
+                    let state = &mut states[target];
+                    let changes = state.skin.dispatch_bang(command.clone(), state.tick);
+                    state.apply_changes(changes, origin)?;
                 }
             }
+            SkinEffect::Visibility { show, fade } => {
+                let state = &mut states[index];
+                let showing = show.unwrap_or_else(|| {
+                    state
+                        .fade
+                        .as_ref()
+                        .map_or(state.fade_hidden, |f| !f.showing)
+                });
+                show_fade(state, showing, fade);
+            }
+            SkinEffect::Move(x, y) => {
+                move_window(source, x, y);
+                let sel = &mut states[index].selection;
+                (sel.x, sel.y) = (x, y);
+                sel.placement = crate::skin::profile::Placement::pixels(x, y);
+                if sel.save_position
+                    && let (Some(profile), Some(config)) = (self.profile, self.config(sel))
+                {
+                    write_ini(profile, &config, "WindowX", &x.to_string())?;
+                    write_ini(profile, &config, "WindowY", &y.to_string())?;
+                }
+            }
+            SkinEffect::Placement { position, anchor } => {
+                let state = &mut states[index];
+                state.selection.placement.set(
+                    position.as_ref().map(|(x, y)| (x.as_str(), y.as_str())),
+                    anchor.as_ref().map(|(x, y)| (x.as_str(), y.as_str())),
+                )?;
+                let (x, y) = state
+                    .selection
+                    .placement
+                    .resolve((state.skin.width, state.skin.height));
+                move_window(source, x, y);
+                (state.selection.x, state.selection.y) = (x, y);
+                if let (Some(profile), Some(config)) = (self.profile, self.config(&state.selection))
+                {
+                    for (pair, xkey, ykey) in [
+                        (position, "WindowX", "WindowY"),
+                        (anchor, "AnchorX", "AnchorY"),
+                    ] {
+                        if let Some((x, y)) = pair {
+                            write_ini(profile, &config, xkey, &x)?;
+                            write_ini(profile, &config, ykey, &y)?;
+                        }
+                    }
+                }
+            }
+            SkinEffect::WindowFlag(key, value) => {
+                let state = &mut states[index];
+                let flag = match key {
+                    "ClickThrough" => &mut state.selection.click_through,
+                    "Draggable" => &mut state.selection.draggable,
+                    "SnapEdges" => &mut state.selection.snap_edges,
+                    "KeepOnScreen" => &mut state.selection.keep_on_screen,
+                    _ => &mut state.selection.auto_select_screen,
+                };
+                *flag = if value == -1 { !*flag } else { value != 0 };
+                let enabled = *flag;
+                if key == "ClickThrough" {
+                    unsafe {
+                        let style = GetWindowLongPtrW(source, GWL_EXSTYLE);
+                        let flag = WS_EX_TRANSPARENT as isize;
+                        SetWindowLongPtrW(
+                            source,
+                            GWL_EXSTYLE,
+                            if enabled { style | flag } else { style & !flag },
+                        );
+                    }
+                } else if key == "Draggable" {
+                    state.draggable = enabled;
+                }
+                if let (Some(profile), Some(config)) = (self.profile, self.config(&state.selection))
+                {
+                    write_ini(profile, &config, key, if enabled { "1" } else { "0" })?;
+                }
+            }
+            SkinEffect::Clipboard(text) => set_clipboard(source, &text)?,
             SkinEffect::Deactivate(config) => {
                 let config = config.map(|config| states[index].skin.config_target(&config, None).0);
                 let found = self.find_target(states, index, config.as_deref());
@@ -1001,6 +1094,8 @@ pub fn run() -> Result<(), String> {
             path: options.skin.ok_or("missing skin path")?,
             x: options.x,
             y: options.y,
+            placement: crate::skin::profile::Placement::pixels(options.x, options.y),
+            auto_select_screen: false,
             z: 0,
             alpha: 255,
             click_through: false,
@@ -1408,7 +1503,9 @@ unsafe extern "system" fn window_proc(
             WM_TIMER if wparam == FADE_TIMER && !state.is_null() => {
                 let state = &mut *state;
                 if let Some(fade) = &state.fade {
-                    let progress = (fade.start.elapsed().as_secs_f32() / 0.18).min(1.0);
+                    let progress = (fade.start.elapsed().as_secs_f32() * 1000.0
+                        / state.skin.fade_duration.max(1) as f32)
+                        .min(1.0);
                     let visible = if fade.showing {
                         progress
                     } else {
@@ -1485,6 +1582,24 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            WM_ACTIVATE if !state.is_null() => {
+                let action = if wparam as u16 == WA_INACTIVE as u16 {
+                    (*state).skin.lifecycle.unfocus.clone()
+                } else {
+                    (*state).skin.lifecycle.focus.clone()
+                };
+                if !action.is_empty() {
+                    (*state).invoke(&action, false);
+                }
+                DefWindowProcW(window, message, wparam, lparam)
+            }
+            WM_POWERBROADCAST if !state.is_null() && wparam == PBT_APMRESUMEAUTOMATIC as usize => {
+                let action = (*state).skin.lifecycle.wake.clone();
+                if !action.is_empty() {
+                    (*state).invoke(&action, false);
+                }
+                1
+            }
             WM_ACTIVATEAPP if wparam == 0 => {
                 clear_drag_selection();
                 DefWindowProcW(window, message, wparam, lparam)
@@ -1501,6 +1616,14 @@ unsafe extern "system" fn window_proc(
                     clear_drag_selection();
                 }
                 let (x, y) = mouse_point(lparam);
+                if let Some(action) = (*state)
+                    .skin
+                    .mouse_at(MouseAction::LeftDown, x, y)
+                    .map(str::to_owned)
+                {
+                    (*state).invoke(&action, true);
+                    return 0;
+                }
                 let skin = &(*state).skin;
                 if selected
                     || ((*state).draggable
@@ -1512,7 +1635,11 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
-            WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_MBUTTONUP if !state.is_null() => {
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+            | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_XBUTTONDOWN | WM_XBUTTONUP
+            | WM_XBUTTONDBLCLK
+                if !state.is_null() =>
+            {
                 (*state).hide_tooltip();
                 if message == WM_LBUTTONUP
                     && (std::mem::take(&mut (*state).suppress_click) || is_drag_selected(window))
@@ -1524,7 +1651,17 @@ unsafe extern "system" fn window_proc(
                     WM_LBUTTONUP => MouseAction::Left,
                     WM_LBUTTONDBLCLK => MouseAction::Double,
                     WM_RBUTTONUP => MouseAction::Right,
-                    _ => MouseAction::Middle,
+                    WM_RBUTTONDOWN => MouseAction::RightDown,
+                    WM_RBUTTONDBLCLK => MouseAction::RightDouble,
+                    WM_MBUTTONDOWN => MouseAction::MiddleDown,
+                    WM_MBUTTONUP => MouseAction::Middle,
+                    WM_MBUTTONDBLCLK => MouseAction::MiddleDouble,
+                    WM_XBUTTONUP if (wparam >> 16) == 1 => MouseAction::X1Up,
+                    WM_XBUTTONDOWN if (wparam >> 16) == 1 => MouseAction::X1Down,
+                    WM_XBUTTONDBLCLK if (wparam >> 16) == 1 => MouseAction::X1Double,
+                    WM_XBUTTONDOWN => MouseAction::X2Down,
+                    WM_XBUTTONUP => MouseAction::X2Up,
+                    _ => MouseAction::X2Double,
                 };
                 if message == WM_RBUTTONUP && GetKeyState(VK_CONTROL as i32) < 0 {
                     (*state)
@@ -1547,10 +1684,16 @@ unsafe extern "system" fn window_proc(
                 PostMessageW(window, RUN_ACTIONS, 0, 0);
                 0
             }
-            WM_MOUSEWHEEL if !state.is_null() => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if !state.is_null() => {
                 let (x, y) = mouse_point(lparam);
                 let (left, top) = window_position(window);
-                let event = if (wparam >> 16) as i16 > 0 {
+                let event = if message == WM_MOUSEHWHEEL {
+                    if (wparam >> 16) as i16 > 0 {
+                        MouseAction::WheelRight
+                    } else {
+                        MouseAction::WheelLeft
+                    }
+                } else if (wparam >> 16) as i16 > 0 {
                     MouseAction::WheelUp
                 } else {
                     MouseAction::WheelDown
@@ -1567,10 +1710,21 @@ unsafe extern "system" fn window_proc(
             WM_SETCURSOR if !state.is_null() && (lparam as u16) == HTCLIENT as u16 => {
                 let (x, y) = cursor_position();
                 let (left, top) = window_position(window);
-                let name = if (*state).skin.mouse_hand(x - left, y - top) {
-                    IDC_HAND
-                } else {
-                    IDC_ARROW
+                let name = match (*state).skin.cursor_name(x - left, y - top) {
+                    "hand" => IDC_HAND,
+                    "text" => IDC_IBEAM,
+                    "help" => IDC_HELP,
+                    "busy" => IDC_APPSTARTING,
+                    "cross" => IDC_CROSS,
+                    "no" => IDC_NO,
+                    "size_all" => IDC_SIZEALL,
+                    "size_nesw" => IDC_SIZENESW,
+                    "size_ns" => IDC_SIZENS,
+                    "size_nwse" => IDC_SIZENWSE,
+                    "size_we" => IDC_SIZEWE,
+                    "uparrow" => IDC_UPARROW,
+                    "wait" => IDC_WAIT,
+                    _ => IDC_ARROW,
                 };
                 SetCursor(LoadCursorW(null_mut(), name));
                 1
@@ -1599,6 +1753,10 @@ unsafe extern "system" fn window_proc(
                 KillTimer(window, UPDATE_TIMER);
                 KillTimer(window, FADE_TIMER);
                 if !state.is_null() && (*state).window == window {
+                    let action = (*state).skin.lifecycle.close.clone();
+                    if !action.is_empty() {
+                        (*state).invoke(&action, false);
+                    }
                     (*state).cancel_delays();
                     (*state).skin.finalize_plugins();
                     (*state).tooltip.take();
@@ -1734,7 +1892,10 @@ fn constrain_drag(window: HWND, rect: &mut RECT, selection: &Selection) {
 
 fn show_fade(state: &mut WindowState, showing: bool, animate: bool) {
     unsafe {
-        if animate && let Some(alpha) = &state.alpha {
+        if animate
+            && state.skin.fade_duration > 0
+            && let Some(alpha) = &state.alpha
+        {
             state.fade = Some(Fade {
                 start: std::time::Instant::now(),
                 showing,
@@ -1757,6 +1918,37 @@ fn show_fade(state: &mut WindowState, showing: bool, animate: bool) {
             state.window,
             if showing { SW_SHOWNOACTIVATE } else { SW_HIDE },
         );
+    }
+}
+
+fn set_clipboard(window: HWND, text: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    let words = wide(text);
+    unsafe {
+        let block = GlobalAlloc(GMEM_MOVEABLE, words.len() * size_of::<u16>());
+        if block.is_null() {
+            return Err(last_error("GlobalAlloc"));
+        }
+        let ptr = GlobalLock(block);
+        if ptr.is_null() {
+            windows_sys::Win32::Foundation::GlobalFree(block);
+            return Err(last_error("GlobalLock"));
+        }
+        std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast(), words.len());
+        GlobalUnlock(block);
+        if OpenClipboard(window) == 0 {
+            windows_sys::Win32::Foundation::GlobalFree(block);
+            return Err(last_error("OpenClipboard"));
+        }
+        let result = if EmptyClipboard() != 0 && !SetClipboardData(13, block).is_null() {
+            Ok(())
+        } else {
+            let err = last_error("SetClipboardData");
+            windows_sys::Win32::Foundation::GlobalFree(block);
+            Err(err)
+        };
+        CloseClipboard();
+        result
     }
 }
 
