@@ -567,6 +567,31 @@ impl Skin {
     }
 
     pub(super) fn script_option_changed(&mut self, name: &str, key: &str, value: &str) -> bool {
+        if self.script_templates.is_none() {
+            let root = self.variables.get("skinspath").map(Path::new);
+            if let Ok((sections, _, _, _)) =
+                super::ini::read_with_variables(&self.source_path, root, self.variables.clone())
+            {
+                let names = self
+                    .measures
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (m.name.clone(), i))
+                    .collect();
+                let accurate = sections
+                    .iter()
+                    .find(|s| s.name == "rainmeter")
+                    .and_then(|s| s.options.get("accuratetext"))
+                    .is_some_and(|s| s == "1");
+                self.script_templates = Some(Templates::new(
+                    &self.source_path,
+                    &sections,
+                    &names,
+                    accurate,
+                    self.variables.get("@").map(|r| Path::new(r).join("Fonts")),
+                ));
+            }
+        }
         let Some(cache) = &mut self.script_templates else {
             return false;
         };
@@ -607,10 +632,26 @@ impl Skin {
             return true;
         }
         if let Some(&index) = cache.names.get(&name) {
-            if key == "disabled" {
-                self.measures[index].disabled = parse_number(value).unwrap_or(0.) != 0.;
-                return true;
+            match key.as_str() {
+                "disabled" => {
+                    self.measures[index].disabled = parse_number(value).unwrap_or(0.) != 0.
+                }
+                "paused" => self.measures[index].paused = parse_number(value).unwrap_or(0.) != 0.,
+                "updatedivider" => {
+                    self.measures[index].divider = parse_number(value).unwrap_or(1.) as i32
+                }
+                "minvalue" => self.measures[index].min = parse_number(value).unwrap_or(0.),
+                "maxvalue" => {
+                    self.measures[index].max = parse_number(value).unwrap_or(1.);
+                    self.measures[index].max_explicit = !value.is_empty();
+                }
+                "invertmeasure" => {
+                    self.measures[index].invert = parse_number(value).unwrap_or(0.) != 0.
+                }
+                "onupdateaction" => self.measures[index].on_update = value.to_owned(),
+                _ => {}
             }
+            section.insert(key.clone(), value.to_owned());
             if let super::MeasureKind::Script(lua) = &mut self.measures[index].kind {
                 lua.options.insert(key.clone(), value.to_owned());
                 if let Err(err) = lua
@@ -623,6 +664,16 @@ impl Skin {
                 }
                 return true;
             }
+            return matches!(
+                key.as_str(),
+                "disabled"
+                    | "paused"
+                    | "updatedivider"
+                    | "minvalue"
+                    | "maxvalue"
+                    | "invertmeasure"
+                    | "onupdateaction"
+            );
         }
         false
     }

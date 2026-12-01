@@ -76,6 +76,8 @@ pub(super) fn route(verb: &str, args: &[String]) -> Option<super::SkinEffect> {
         _ => (verb, false),
     };
     let count = match base {
+        "!showblur" | "!hideblur" | "!toggleblur" => 0,
+        "!addblur" | "!removeblur" => 1,
         "!hide" | "!show" | "!toggle" | "!hidefade" | "!showfade" | "!togglefade" | "!redraw"
         | "!update" | "!skincustommenu" | "!skinmenu" | "!refresh" | "!deactivateconfig" => 0,
         "!fadeduration"

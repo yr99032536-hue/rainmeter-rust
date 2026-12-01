@@ -280,6 +280,9 @@ impl Runtime<'_> {
         };
         let result = (|| {
             state.skin.initialize_plugins(window, self.plugin_dirs)?;
+            if state.skin.blur.enabled {
+                state.skin.blur.apply(window);
+            }
             state.update(true)?;
             // SAFETY: This thread owns the live window and the timer.
             unsafe {
@@ -598,7 +601,7 @@ impl Runtime<'_> {
                 let config = config.map(|config| states[index].skin.config_target(&config, None).0);
                 let found = self.find_target(states, index, config.as_deref());
                 for target in found {
-                    self.deactivate(&states[target], input)?;
+                    self.deactivate(&states[target], true)?;
                 }
             }
             SkinEffect::Refresh(config) => {
@@ -627,7 +630,7 @@ impl Runtime<'_> {
                 config,
                 file,
                 toggle,
-            } if input || origin == ActionOrigin::DelayedAutomatic && !source.is_null() => {
+            } => {
                 let root = self.root.ok_or("ActivateConfig needs a skin root")?;
                 let (config, file) = states[index].skin.config_target(&config, file.as_deref());
                 let current = self
@@ -673,7 +676,6 @@ impl Runtime<'_> {
                     }
                 }
             }
-            SkinEffect::Activate { .. } => {}
             SkinEffect::WriteKey(values) => {
                 let path = if values.len() == 3 {
                     selection.path.clone()
@@ -752,6 +754,9 @@ impl Runtime<'_> {
                 {
                     return Err(last_error("SetTimer"));
                 }
+            }
+            if skin.blur.enabled || state.skin.blur.enabled {
+                skin.blur.apply(state.window);
             }
             state.skin = skin;
             state.selection = selected;

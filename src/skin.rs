@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub(crate) mod actions;
 mod bitmap;
+mod blur;
 mod clock;
 mod conditions;
 mod dynamic;
@@ -55,8 +56,10 @@ pub struct Skin {
     plugin_options: Vec<(String, Options)>,
     refresh: String,
     pub lifecycle: Lifecycle,
+    pub blur: blur::Blur,
     pub fade_duration: u32,
     pub folder: PathBuf,
+    source_path: PathBuf,
     pub groups: Vec<String>,
     pub drag_groups: Vec<String>,
     pub settings_files: HashMap<PathBuf, Option<crate::settings_watch::FileStamp>>,
@@ -841,6 +844,7 @@ impl Skin {
                         private_fonts.clone(),
                     )
                 }),
+            source_path: path.to_owned(),
             script_error: None,
             updating_measures: Vec::new(),
             width: 1,
@@ -885,6 +889,7 @@ impl Skin {
             plugins: None,
             plugin_options,
             refresh: option(&settings, "onrefreshaction", "").into(),
+            blur: blur::Blur::new(&settings),
             lifecycle: Lifecycle {
                 close: option(&settings, "oncloseaction", "").into(),
                 focus: option(&settings, "onfocusaction", "").into(),
@@ -1367,6 +1372,20 @@ impl Skin {
                         show,
                         fade: command.ends_with("fade"),
                     });
+                }
+                ("!showblur" | "!hideblur" | "!toggleblur", []) => {
+                    let enabled = match command.as_str() {
+                        "!showblur" => true,
+                        "!hideblur" => false,
+                        _ => !self.blur.enabled,
+                    };
+                    self.blur.set(self.window, enabled);
+                }
+                ("!addblur" | "!removeblur", [region]) => {
+                    self.blur.modify(region, command == "!addblur");
+                    if self.blur.enabled {
+                        self.blur.apply(self.window);
+                    }
                 }
                 ("!setclip", [text, ..]) => changes
                     .effects
