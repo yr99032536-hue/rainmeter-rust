@@ -558,7 +558,7 @@ impl Skin {
         if self.script_templates.is_none() {
             let root = self.variables.get("skinspath").map(Path::new);
             if let Ok((sections, _, _, _)) =
-                super::ini::read_with_variables(&self.source_path, root, self.variables.clone())
+                super::ini::read_with_variables(&self.source_path, root, self.variables.as_ref().clone())
             {
                 let names = self
                     .measures
