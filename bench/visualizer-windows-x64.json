@@ -1,0 +1,698 @@
+{
+  "platform": "Windows x64",
+  "baseline_commit": "13c2aa150a21a35f9a7a0f9aefbc35f29818d27a",
+  "optimized_commit": "d82e9e1",
+  "units": {
+    "cpu_ms_per_second": "Milliseconds of process CPU time per second of elapsed time",
+    "million_cycles_per_second": "Millions of CPU cycles per second",
+    "summary_values": [
+      "median",
+      "minimum",
+      "maximum"
+    ]
+  },
+  "method": "An identical local stereo PCM test signal was replayed in all runs. Phase profiling used the Visualizer and the original AudioLevel DLL. Plugin counters include native measurement callbacks. Presentation counters include painting and delivering the window surface. Total process counters used release builds with no phase instrumentation, including 12 active widgets and the same AudioLevel, EasyBlur and WebNowPlaying DLLs. Builds were alternated. Each sample ran for approximately six seconds. No GPU or desktop compositor activity is included in the process counters.",
+  "verification": {
+    "recorded_visualizer_frames_with_identical_pixels": 10,
+    "configured_skin_variants": 428,
+    "common_behavior_comparisons": 21,
+    "automated_tests_passed": 64
+  },
+  "wave_sha256": "9a3e65576356aaed4051472ab70aa64d9f458aa4ccbd0cc5bd40c7975def801a",
+  "phases_summary": {
+    "profile-after": {
+      "cpu_ms_per_second": [
+        7.798,
+        2.6,
+        7.801
+      ],
+      "million_cycles_per_second": [
+        31.828,
+        28.818,
+        33.586
+      ],
+      "private_mib": [
+        7.348,
+        7.336,
+        7.402
+      ],
+      "working_mib": [
+        24.77,
+        24.754,
+        28.707
+      ],
+      "ticks": [
+        97,
+        96,
+        97
+      ],
+      "phase": {
+        "plugin": [
+          9.409,
+          8.676,
+          9.571
+        ],
+        "present": [
+          16.002,
+          14.232,
+          17.417
+        ],
+        "submit": [
+          14.692,
+          13.114,
+          16.04
+        ],
+        "clear_pair": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "draw_pair": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "alpha_rebuild": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "million_cycles_per_painted_frame": [
+        0.991,
+        0.882,
+        1.091
+      ]
+    },
+    "profile-before": {
+      "cpu_ms_per_second": [
+        46.801,
+        38.896,
+        54.606
+      ],
+      "million_cycles_per_second": [
+        199.829,
+        176.07,
+        254.925
+      ],
+      "private_mib": [
+        7.387,
+        7.355,
+        7.391
+      ],
+      "working_mib": [
+        25.996,
+        25.996,
+        26.0
+      ],
+      "ticks": [
+        97,
+        96,
+        97
+      ],
+      "phase": {
+        "plugin": [
+          8.509,
+          8.445,
+          9.264
+        ],
+        "present": [
+          185.149,
+          161.465,
+          242.134
+        ],
+        "submit": [
+          10.357,
+          8.601,
+          12.696
+        ],
+        "clear_pair": [
+          7.661,
+          7.105,
+          9.102
+        ],
+        "draw_pair": [
+          124.374,
+          103.41,
+          168.284
+        ],
+        "alpha_rebuild": [
+          42.012,
+          41.686,
+          51.179
+        ]
+      },
+      "million_cycles_per_painted_frame": [
+        11.59,
+        10.002,
+        15.041
+      ]
+    }
+  },
+  "paired_summary": {
+    "release-after": {
+      "cpu_ms_per_second": [
+        5.202,
+        2.6,
+        13.001
+      ],
+      "million_cycles_per_second": [
+        23.845,
+        22.914,
+        25.831
+      ],
+      "private_mib": [
+        40.82,
+        40.527,
+        40.883
+      ],
+      "working_mib": [
+        74.723,
+        74.508,
+        74.801
+      ],
+      "ticks": [
+        96,
+        96,
+        97
+      ]
+    },
+    "release-before": {
+      "cpu_ms_per_second": [
+        23.403,
+        10.401,
+        44.204
+      ],
+      "million_cycles_per_second": [
+        154.445,
+        145.157,
+        181.069
+      ],
+      "private_mib": [
+        40.73,
+        40.543,
+        40.789
+      ],
+      "working_mib": [
+        75.809,
+        75.785,
+        75.871
+      ],
+      "ticks": [
+        97,
+        96,
+        97
+      ]
+    }
+  },
+  "phases": [
+    {
+      "label": "profile-before",
+      "ordinal": 1,
+      "seconds": 6.009002900000269,
+      "ticks": 97,
+      "bands": [
+        18,
+        19
+      ],
+      "cpu_ms_per_second": 54.605565259418555,
+      "million_cycles_per_second": 176.06972447957259,
+      "working_mib": 26.0,
+      "private_mib": 7.38671875,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 1,
+      "phase": {
+        "plugin": {
+          "calls": 4947,
+          "million_cycles_per_second": 8.509149329915902
+        },
+        "present": {
+          "calls": 97,
+          "million_cycles_per_second": 161.46462751747993
+        },
+        "submit": {
+          "calls": 97,
+          "million_cycles_per_second": 8.600743394548486
+        },
+        "clear_pair": {
+          "calls": 97,
+          "million_cycles_per_second": 7.104817839245524
+        },
+        "draw_pair": {
+          "calls": 97,
+          "million_cycles_per_second": 103.41042388246679
+        },
+        "alpha_rebuild": {
+          "calls": 97,
+          "million_cycles_per_second": 41.68561026988168
+        }
+      }
+    },
+    {
+      "label": "profile-after",
+      "ordinal": 1,
+      "seconds": 6.010313900000256,
+      "ticks": 97,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 2.5996978294260695,
+      "million_cycles_per_second": 31.82848586327444,
+      "working_mib": 28.70703125,
+      "private_mib": 7.40234375,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 1,
+      "phase": {
+        "plugin": {
+          "calls": 4947,
+          "million_cycles_per_second": 9.408800595256364
+        },
+        "present": {
+          "calls": 97,
+          "million_cycles_per_second": 16.00164726837244
+        },
+        "submit": {
+          "calls": 97,
+          "million_cycles_per_second": 14.692278384993545
+        },
+        "clear_pair": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        },
+        "draw_pair": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        },
+        "alpha_rebuild": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        }
+      }
+    },
+    {
+      "label": "profile-after",
+      "ordinal": 2,
+      "seconds": 6.011072700000113,
+      "ticks": 96,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 7.798108979783112,
+      "million_cycles_per_second": 33.58641944223969,
+      "working_mib": 24.76953125,
+      "private_mib": 7.34765625,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 1,
+      "phase": {
+        "plugin": {
+          "calls": 4896,
+          "million_cycles_per_second": 9.570915686978617
+        },
+        "present": {
+          "calls": 96,
+          "million_cycles_per_second": 17.417490059635785
+        },
+        "submit": {
+          "calls": 96,
+          "million_cycles_per_second": 16.040075509317692
+        },
+        "clear_pair": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        },
+        "draw_pair": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        },
+        "alpha_rebuild": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        }
+      }
+    },
+    {
+      "label": "profile-before",
+      "ordinal": 2,
+      "seconds": 6.025696300000163,
+      "ticks": 97,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 38.895919796023186,
+      "million_cycles_per_second": 254.92454224750065,
+      "working_mib": 25.99609375,
+      "private_mib": 7.35546875,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 1,
+      "phase": {
+        "plugin": {
+          "calls": 4947,
+          "million_cycles_per_second": 9.264356054585507
+        },
+        "present": {
+          "calls": 97,
+          "million_cycles_per_second": 242.13387953189087
+        },
+        "submit": {
+          "calls": 97,
+          "million_cycles_per_second": 12.696173718545678
+        },
+        "clear_pair": {
+          "calls": 97,
+          "million_cycles_per_second": 9.102337102518511
+        },
+        "draw_pair": {
+          "calls": 97,
+          "million_cycles_per_second": 168.2836083192531
+        },
+        "alpha_rebuild": {
+          "calls": 97,
+          "million_cycles_per_second": 51.17912514110471
+        }
+      }
+    },
+    {
+      "label": "profile-before",
+      "ordinal": 3,
+      "seconds": 6.009492799999862,
+      "ticks": 96,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 46.8009546496181,
+      "million_cycles_per_second": 199.82862813314753,
+      "working_mib": 25.99609375,
+      "private_mib": 7.390625,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 1,
+      "phase": {
+        "plugin": {
+          "calls": 4896,
+          "million_cycles_per_second": 8.445463650443374
+        },
+        "present": {
+          "calls": 96,
+          "million_cycles_per_second": 185.14930627756567
+        },
+        "submit": {
+          "calls": 96,
+          "million_cycles_per_second": 10.357089536741176
+        },
+        "clear_pair": {
+          "calls": 96,
+          "million_cycles_per_second": 7.660866321364269
+        },
+        "draw_pair": {
+          "calls": 96,
+          "million_cycles_per_second": 124.37350037261334
+        },
+        "alpha_rebuild": {
+          "calls": 96,
+          "million_cycles_per_second": 42.01206314782603
+        }
+      }
+    },
+    {
+      "label": "profile-after",
+      "ordinal": 3,
+      "seconds": 6.008721899999728,
+      "ticks": 97,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 7.801159843993133,
+      "million_cycles_per_second": 28.818160980292305,
+      "working_mib": 24.75390625,
+      "private_mib": 7.3359375,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 1,
+      "phase": {
+        "plugin": {
+          "calls": 4947,
+          "million_cycles_per_second": 8.67582821564805
+        },
+        "present": {
+          "calls": 97,
+          "million_cycles_per_second": 14.231698258493854
+        },
+        "submit": {
+          "calls": 97,
+          "million_cycles_per_second": 13.113882837547129
+        },
+        "clear_pair": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        },
+        "draw_pair": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        },
+        "alpha_rebuild": {
+          "calls": 0,
+          "million_cycles_per_second": 0.0
+        }
+      }
+    }
+  ],
+  "paired": [
+    {
+      "label": "release-before",
+      "ordinal": 1,
+      "seconds": 6.009078399999908,
+      "ticks": 97,
+      "bands": [
+        17,
+        19
+      ],
+      "cpu_ms_per_second": 44.20394981034098,
+      "million_cycles_per_second": 181.06872994035436,
+      "working_mib": 75.87109375,
+      "private_mib": 40.78125,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-after",
+      "ordinal": 1,
+      "seconds": 6.009591200000159,
+      "ticks": 96,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 13.000052316370194,
+      "million_cycles_per_second": 22.913551257861993,
+      "working_mib": 74.75390625,
+      "private_mib": 40.8828125,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-after",
+      "ordinal": 2,
+      "seconds": 6.009460599999784,
+      "ticks": 97,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 2.600066967740925,
+      "million_cycles_per_second": 23.84483609061438,
+      "working_mib": 74.5078125,
+      "private_mib": 40.52734375,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-before",
+      "ordinal": 2,
+      "seconds": 6.009069599999748,
+      "ticks": 97,
+      "bands": [
+        18,
+        19
+      ],
+      "cpu_ms_per_second": 10.40094459881154,
+      "million_cycles_per_second": 155.2127597257384,
+      "working_mib": 75.80859375,
+      "private_mib": 40.5546875,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-before",
+      "ordinal": 3,
+      "seconds": 6.0075857999995605,
+      "ticks": 97,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 39.013175642038625,
+      "million_cycles_per_second": 154.44521841037508,
+      "working_mib": 75.8046875,
+      "private_mib": 40.73046875,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-after",
+      "ordinal": 3,
+      "seconds": 6.007764599999973,
+      "ticks": 96,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 5.201601940262463,
+      "million_cycles_per_second": 24.649909884951327,
+      "working_mib": 74.80078125,
+      "private_mib": 40.86328125,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-after",
+      "ordinal": 4,
+      "seconds": 6.008934800000134,
+      "ticks": 96,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 13.001472407388787,
+      "million_cycles_per_second": 23.16652445621425,
+      "working_mib": 74.58203125,
+      "private_mib": 40.56640625,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-before",
+      "ordinal": 4,
+      "seconds": 6.007931699999972,
+      "ticks": 96,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 13.00364316724845,
+      "million_cycles_per_second": 145.15656477919083,
+      "working_mib": 75.828125,
+      "private_mib": 40.7890625,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-before",
+      "ordinal": 5,
+      "seconds": 6.008740400000079,
+      "ticks": 96,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 23.403407476215506,
+      "million_cycles_per_second": 149.4855612334306,
+      "working_mib": 75.78515625,
+      "private_mib": 40.54296875,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    },
+    {
+      "label": "release-after",
+      "ordinal": 5,
+      "seconds": 6.009913400000187,
+      "ticks": 96,
+      "bands": [
+        19,
+        19
+      ],
+      "cpu_ms_per_second": 5.199742146034755,
+      "million_cycles_per_second": 25.83095556751203,
+      "working_mib": 74.72265625,
+      "private_mib": 40.8203125,
+      "dims": [
+        751,
+        429
+      ],
+      "frame_changed": true,
+      "processes_windows": 12,
+      "phase": {}
+    }
+  ]
+}
