@@ -1,3 +1,80 @@
+mod execute;
+mod measure;
+mod meter;
+
+pub struct DelayedActions(Vec<Command>);
+
+#[derive(Default)]
+pub struct SkinChanges {
+    pub drawing_changed: bool,
+    pub opacity: Option<u8>,
+    pub effects: Vec<SkinEffect>,
+}
+
+pub enum SkinEffect {
+    Delay(u32, DelayedActions),
+    EmptyRecycleBin(bool),
+    Open(String),
+    Application(String, Vec<String>),
+    Menu(bool),
+    Route {
+        command: Vec<String>,
+        target: String,
+        group: bool,
+    },
+    Visibility {
+        show: Option<bool>,
+        fade: bool,
+    },
+    Move(i32, i32),
+    Placement {
+        position: Option<(String, String)>,
+        anchor: Option<(String, String)>,
+    },
+    WindowFlag(&'static str, i32),
+    FadeDuration(u32),
+    Clipboard(String),
+    ZPosition(i32),
+    Refresh(Option<String>),
+    RefreshGroup(String),
+    Update,
+    Deactivate(Option<String>),
+    Activate {
+        config: String,
+        file: Option<String>,
+        toggle: bool,
+    },
+    WriteKey(Vec<String>),
+}
+
+enum Target<'a> {
+    Named(&'a str),
+    Group(&'a str),
+    All,
+}
+
+impl<'a> Target<'a> {
+    fn new(text: &'a str, group: bool) -> Self {
+        if group {
+            Self::Group(text)
+        } else if text == "*" {
+            Self::All
+        } else {
+            Self::Named(text)
+        }
+    }
+
+    fn matches(&self, name: &str, groups: &[String]) -> bool {
+        match self {
+            Self::Named(target) => name.eq_ignore_ascii_case(target),
+            Self::Group(target) => groups
+                .iter()
+                .any(|group| group.eq_ignore_ascii_case(target)),
+            Self::All => true,
+        }
+    }
+}
+
 pub(crate) enum Command {
     Bang(Vec<String>),
     ExternalBang(Vec<String>),
