@@ -208,6 +208,7 @@ struct Runtime<'a> {
     plugin_dirs: &'a [PathBuf],
     count: &'a Rc<Cell<usize>>,
     using_profile: bool,
+    single_skin_error: Option<String>,
 }
 
 #[allow(
@@ -351,11 +352,7 @@ impl Runtime<'_> {
                     continue;
                 }
                 if let Err(error) = self.effect(states, index, effect, input, trace) {
-                    let _ = record_profile(trace, "error", &states[index].selection, &error);
-                    if self.using_profile && trace.is_none() {
-                        log_skin_error(&states[index].selection.path, &error);
-                    }
-                    eprintln!("{error}");
+                    self.report_skin_error(&states[index].selection, trace, &error);
                 }
             }
         }
@@ -421,7 +418,32 @@ impl Runtime<'_> {
                 }
             }
         }
-        states.retain(|state| !state.window.is_null() || state.error.is_some());
+        self.reap_windows(states, trace);
+    }
+
+    fn reap_windows(&mut self, states: &mut Vec<Box<WindowState>>, trace: &mut Option<File>) {
+        states.retain_mut(|state| {
+            if let Some(error) = state.error.take() {
+                if self.using_profile {
+                    self.report_skin_error(&state.selection, trace, &error);
+                } else {
+                    self.single_skin_error.get_or_insert(error);
+                }
+            }
+            !state.window.is_null()
+        });
+    }
+
+    fn report_skin_error(&self, selection: &Selection, trace: &mut Option<File>, error: &str) {
+        if let Err(trace_error) = record_profile(trace, "error", selection, error) {
+            eprintln!(
+                "Could not trace {}: {trace_error}. {error}",
+                selection.path.display()
+            );
+        }
+        if self.using_profile && trace.is_none() {
+            log_skin_error(&selection.path, error);
+        }
     }
 
     fn config(&self, selection: &Selection) -> Option<String> {
@@ -1081,9 +1103,19 @@ impl WindowState {
         };
         let changes = self.skin.resume_actions(commands, self.tick);
         if let Err(error) = self.apply_changes(changes, origin) {
-            self.error = Some(error);
+            self.note_error(error);
         }
     }
+
+    fn note_error(&mut self, error: String) {
+        if self.error.is_none() {
+            self.error = Some(error);
+            // A sent Win32 message can invoke this callback outside DispatchMessage.
+            // Wake the owning thread even if the callback also destroys the window.
+            unsafe { PostMessageW(null_mut(), RUN_ACTIONS, 0, 0) };
+        }
+    }
+
     fn update(&mut self, force_present: bool) -> Result<(), String> {
         // SAFETY: GetLocalTime initializes the SYSTEMTIME passed by reference.
         let time = unsafe {
@@ -1109,6 +1141,9 @@ impl WindowState {
     }
 
     fn apply_changes(&mut self, changes: SkinChanges, origin: ActionOrigin) -> Result<(), String> {
+        if let Some(error) = self.skin.script_error.take() {
+            self.note_error(error);
+        }
         let moving = self.skin.has_active_transitions();
         if moving != self.transition_timer {
             if moving {
@@ -1188,7 +1223,7 @@ impl WindowState {
             ActionOrigin::Automatic
         };
         if let Err(error) = self.apply_changes(changes, origin) {
-            self.error = Some(error);
+            self.note_error(error);
         }
     }
 
@@ -1250,7 +1285,7 @@ impl WindowState {
                 ActionOrigin::User,
             )
         {
-            self.error = Some(error);
+            self.note_error(error);
         }
     }
     fn mouse_over(&mut self, point: Option<(i32, i32)>) {
@@ -1503,16 +1538,17 @@ pub fn run() -> Result<(), String> {
         if RegisterClassW(&class) == 0 {
             return Err(last_error("RegisterClassW"));
         }
+        let mut runtime = Runtime {
+            instance,
+            class_name: &class_name,
+            root: root.as_deref(),
+            profile: profile_path.as_deref(),
+            plugin_dirs: &options.plugin_dirs,
+            count: &count,
+            using_profile,
+            single_skin_error: None,
+        };
         let result = (|| {
-            let mut runtime = Runtime {
-                instance,
-                class_name: &class_name,
-                root: root.as_deref(),
-                profile: profile_path.as_deref(),
-                plugin_dirs: &options.plugin_dirs,
-                count: &count,
-                using_profile,
-            };
             for (skin, selection) in prepared {
                 let path = selection.path.clone();
                 if let Err(error) = runtime.add(
@@ -1606,12 +1642,10 @@ pub fn run() -> Result<(), String> {
                 DestroyWindow(window);
             }
         }
+        runtime.reap_windows(&mut states, &mut profile_trace);
         result?;
+        runtime.single_skin_error.map_or(Ok(()), Err)
     }
-    states
-        .iter_mut()
-        .find_map(|state| state.error.take())
-        .map_or(Ok(()), Err)
 }
 
 struct ComApartment;
@@ -1797,22 +1831,17 @@ unsafe extern "system" fn window_proc(
                     },
                     ActionOrigin::Automatic,
                 ) {
-                    state.error = Some(error);
+                    state.note_error(error);
                 }
                 0
             }
-            WM_TIMER if wparam == UPDATE_TIMER && !state.is_null() => {
-                if let Err(error) = (*state).update(false) {
-                    (*state).error = Some(error);
-                    DestroyWindow(window);
-                }
-                0
-            }
-            crate::plugins::PLUGIN_READY | crate::gallery_measures::WEB_READY
-                if !state.is_null() =>
+            WM_TIMER | crate::plugins::PLUGIN_READY | crate::gallery_measures::WEB_READY
+                if !state.is_null() && (message != WM_TIMER || wparam == UPDATE_TIMER) =>
             {
-                if let Err(error) = (*state).update(false) {
-                    (*state).error = Some(error);
+                let state = &mut *state;
+                if let Err(error) = state.update(false) {
+                    state.note_error(error);
+                    DestroyWindow(window);
                 }
                 0
             }

@@ -1,4 +1,4 @@
-"""Exercise Windows profile loading, Gallery activation, moving and failed live reloads."""
+"""Exercise Windows profile loading, activation, moving, failed live reloads and Lua fault cleanup."""
 import argparse
 import ctypes
 from ctypes import wintypes
@@ -29,12 +29,18 @@ def main():
     ui.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     ui.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    ui.GetGuiResources.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    ui.GetGuiResources.restype = wintypes.DWORD
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
 
     with tempfile.TemporaryDirectory(prefix="rainmeter-isolation-") as temp:
         root = Path(temp) / "skins"
         profile = Path(temp) / "Rainmeter.ini"
         trace = Path(temp) / "check.tsv"
-        env = dict(os.environ, LOCALAPPDATA=temp)
+        env = dict(os.environ, LOCALAPPDATA=temp, RAINMETER_RUST_PROFILE=str(profile))
         log = Path(temp) / "Rainmeter Rust/logs/skin-errors.log"
         box = "[Box]\nMeter=Image\nW=40\nH=32\nSolidColor=25,80,255,255\n"
         header = "[Rainmeter]\nUpdate=250\nDragGroup=Friends\n"
@@ -66,10 +72,24 @@ def main():
         target = create("Target", "A.ini", header + box +
                         'LeftMouseUpAction=[!ActivateConfig "Target" "B.ini"]\n')
         variant = create("Target", "B.ini", header + missing + box)
+        late_fault = create(
+            "LateFault", "LateFault.ini",
+            header + box + "[Lua]\nMeasure=Script\nScriptFile=LateFault.lua\n",
+        )
+        create(
+            "LateFault", "LateFault.lua",
+            'count = 0\nfunction Update()\n count = count + 1\n'
+            ' if count == 3 then error("late lifecycle failure") end\n return count\nend\n',
+        )
+
+        def send(*command):
+            subprocess.run([exe, *command], capture_output=True, env=env, check=True, timeout=10)
+
         profile_header = f"[Rainmeter]\nSkinPath={root}\\\n"
         failures = "[Absent]\nActive=99\n[Lua]\nActive=1\n[Plugin]\nActive=1\n"
         config = (profile_header + failures + "[Launcher]\nActive=1\nWindowX=-800\nWindowY=-800\nKeepOnScreen=0\n" +
-                  "[Target]\nActive=0\nWindowX=-710\nWindowY=-730\n")
+                  "[Target]\nActive=0\nWindowX=-710\nWindowY=-730\n"
+                  "[LateFault]\nActive=0\nWindowX=-800\nWindowY=-800\nKeepOnScreen=0\n")
         profile.write_text(config, encoding="utf-16")
         args = [exe, "--profile", str(profile), "--plugin-dir", temp]
         checked = subprocess.run(args + ["--check", "--profile-trace", str(trace)],
@@ -109,15 +129,39 @@ def main():
                 return ui.GetWindowRect(window(target), ctypes.byref(rect)) and rect.right - rect.left == 64
 
             wait_for(resized)
-            assert process.poll() is None
+            process_handle = kernel.OpenProcess(0x0400, False, process.pid)
+            assert process_handle, ctypes.get_last_error()
+            try:
+                initial_gdi = ui.GetGuiResources(process_handle, 0)
+                assert initial_gdi > 0
+                for attempt in range(1, 7):
+                    send("!ActivateConfig", "LateFault", late_fault.name)
+                    wait_for(lambda: window(late_fault))
+
+                    def fault_finished():
+                        errors = log.read_text(encoding="utf-8").count("late lifecycle failure")
+                        return not window(late_fault) and errors == attempt
+
+                    wait_for(fault_finished)
+                    wait_for(lambda: ui.GetGuiResources(process_handle, 0) == initial_gdi)
+                assert window(launcher) == launch_hwnd and window(target)
+            finally:
+                kernel.CloseHandle(process_handle)
+            send("!Quit")
+            assert process.wait(timeout=10) == 0
         finally:
             if process.poll() is None:
                 process.terminate()
             process.wait(timeout=10)
         profile.write_text(profile_header + failures, encoding="utf-16")
         assert subprocess.run(args, capture_output=True, env=env, timeout=10).returncode == 1
+        assert subprocess.run(
+            [exe, "--skin", str(late_fault), "--x", "-800", "--y", "-800"],
+            capture_output=True, env=env, timeout=10,
+        ).returncode == 1
         print("PASS: partial startup, strict check, diagnostics, saved position, neighbor snap, independent drag, "
-              "failed variant, failed and repaired live edit, and all-invalid startup")
+              "failed variant, failed and repaired live edit, late Lua error isolation and cleanup, "
+              "and all-invalid startup")
 
 
 if __name__ == "__main__":
