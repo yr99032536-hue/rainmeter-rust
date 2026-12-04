@@ -1,3 +1,5 @@
+mod bars;
+
 use crate::skin::{MeterKind, Skin};
 use std::ptr::{NonNull, null, null_mut};
 
@@ -13,6 +15,7 @@ pub struct AlphaSurface {
     black: Dib,
     white: Dib,
     size: SIZE,
+    rectangles: bars::Rectangles,
 }
 
 impl AlphaSurface {
@@ -32,6 +35,7 @@ impl AlphaSurface {
             black: Dib::new(size, pixels)?,
             white: Dib::new(size, pixels)?,
             size,
+            rectangles: bars::Rectangles::default(),
         })
     }
 
@@ -80,8 +84,14 @@ impl AlphaSurface {
                     && m.background_gradient.is_none()
                     && matches!(m.kind, MeterKind::Bar { .. } | MeterKind::Box { .. })
             });
-        if bars_only && self.render(|dc| crate::shape::draw_bars(dc, skin).is_ok()) {
-            return;
+        if bars_only {
+            if self.rectangles.paint(skin, &mut self.black, self.size)
+                || self.render(|dc| crate::shape::draw_bars(dc, skin).is_ok())
+            {
+                return;
+            }
+        } else {
+            self.rectangles.invalidate();
         }
         let draw_list = crate::desktop::render::DrawList::new(skin);
         self.render(|dc| {
@@ -515,6 +525,80 @@ mod tests {
             (6, 6, [0; 4]),
         ] {
             assert_eq!(pixels[y * skin.width as usize + x], expected, "({x},{y})");
+        }
+    }
+
+    #[test]
+    fn independent_rectangles_match_the_two_pass_pixels_across_updates() {
+        let mut skin = Skin::from_ini(
+            r#"
+[Rainmeter]
+Update=50
+BackgroundMode=2
+SolidColor=87,15,79,38
+[Audio]
+Measure=Calc
+Formula=(Counter % 9) / 8
+MinValue=0
+MaxValue=1
+[Left]
+Meter=Bar
+MeasureName=Audio
+X=-2
+Y=1
+W=7
+H=18
+SolidColor=29,97,153,73
+BarColor=219,181,73,50
+[Right]
+Meter=Bar
+MeasureName=Audio
+X=8
+Y=2
+W=13
+H=8
+BarOrientation=Horizontal
+Flip=1
+SolidColor=120,81,109,215
+BarColor=42,98,44,255
+[Box]
+Meter=Image
+X=8
+Y=11
+W=7
+H=7
+SolidColor=0,33,196,35
+"#,
+        )
+        .unwrap();
+        let mut actual = AlphaSurface::new(skin.width, skin.height).unwrap();
+        let mut reference = AlphaSurface::new(skin.width, skin.height).unwrap();
+        let time = unsafe { std::mem::zeroed() };
+        for tick in 0..30 {
+            match tick {
+                10 => {
+                    skin.apply_actions("!HideMeter Right", tick);
+                }
+                11 => {
+                    skin.apply_actions("!ShowMeter Right", tick);
+                }
+                12 => {
+                    skin.apply_actions("!SetOption Left BarColor 10,40,35,138", tick);
+                }
+                _ => {}
+            }
+            skin.update(tick, &time);
+            assert!(
+                actual
+                    .rectangles
+                    .paint(&skin, &mut actual.black, actual.size)
+            );
+            assert!(reference.render(|dc| crate::shape::draw_bars(dc, &skin).is_ok()));
+            assert_eq!(
+                actual.black.pixels(),
+                reference.black.pixels(),
+                "tick {tick}"
+            );
         }
     }
 

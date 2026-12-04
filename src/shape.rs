@@ -24,6 +24,44 @@ pub(crate) fn filled_bar(mut rect: RECT, fraction: f64, horizontal: bool, flip: 
 /// All visible meters are independent, integer-aligned rectangles. Keep one native
 /// graphics context and brush for the pass, including when many FFT bands change.
 pub(crate) fn draw_bars(dc: gdi::HDC, skin: &Skin) -> Result<(), String> {
+    let panel = (
+        RECT {
+            left: 0,
+            top: 0,
+            right: skin.width,
+            bottom: skin.height,
+        },
+        skin.background,
+    );
+    let meters = skin
+        .meters
+        .iter()
+        .filter(|meter| meter.visible)
+        .flat_map(|meter| {
+            let bounds = meter.bounds();
+            match &meter.kind {
+                MeterKind::Box { color } => [Some((bounds, *color)), None],
+                MeterKind::Bar {
+                    fraction,
+                    color,
+                    background,
+                    horizontal,
+                    flip,
+                } => [
+                    Some((bounds, *background)),
+                    Some((filled_bar(bounds, *fraction, *horizontal, *flip), *color)),
+                ],
+                _ => [None, None],
+            }
+        })
+        .flatten();
+    paint_rectangles(dc, std::iter::once(panel).chain(meters))
+}
+
+pub(crate) fn paint_rectangles(
+    dc: gdi::HDC,
+    rectangles: impl IntoIterator<Item = (RECT, [u8; 4])>,
+) -> Result<(), String> {
     crate::image::start_gdiplus()?;
     // SAFETY: The graphics context borrows the private DIB DC only for this pass.
     unsafe {
@@ -51,36 +89,8 @@ pub(crate) fn draw_bars(dc: gdi::HDC, skin: &Skin) -> Result<(), String> {
                 ),
             )
         };
-        fill(
-            RECT {
-                left: 0,
-                top: 0,
-                right: skin.width,
-                bottom: skin.height,
-            },
-            skin.background,
-        )?;
-        for meter in skin.meters.iter().filter(|meter| meter.visible) {
-            let bounds = RECT {
-                left: meter.x,
-                top: meter.y,
-                right: meter.x.saturating_add(meter.width),
-                bottom: meter.y.saturating_add(meter.height),
-            };
-            match &meter.kind {
-                MeterKind::Box { color } => fill(bounds, *color)?,
-                MeterKind::Bar {
-                    fraction,
-                    color,
-                    background,
-                    horizontal,
-                    flip,
-                } => {
-                    fill(bounds, *background)?;
-                    fill(filled_bar(bounds, *fraction, *horizontal, *flip), *color)?;
-                }
-                _ => return Err("unsupported meter in bar renderer".into()),
-            }
+        for (bounds, color) in rectangles {
+            fill(bounds, color)?;
         }
     }
     Ok(())
