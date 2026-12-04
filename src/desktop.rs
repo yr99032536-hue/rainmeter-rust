@@ -1,4 +1,5 @@
 mod administration;
+mod configuration;
 pub(crate) mod render;
 use crate::layered::AlphaSurface;
 use crate::settings_watch::{DirectoryWatch, FileStamp};
@@ -163,6 +164,7 @@ struct WindowState {
     diagnostic_trace: Option<File>,
     error: Option<String>,
     window: HWND,
+    committed: bool,
     count: Rc<Cell<usize>>,
     draggable: bool,
     alpha: Option<AlphaSurface>,
@@ -185,6 +187,40 @@ struct WindowState {
     cursors: CursorCache,
     tooltip: Option<Tooltip>,
     tooltip_point: Option<(i32, i32)>,
+}
+
+struct PendingWidget(Option<Box<WindowState>>);
+
+impl PendingWidget {
+    fn record_ready(&self, trace: &mut Option<File>) -> Result<(), String> {
+        let state = self.0.as_ref().unwrap();
+        record_profile(
+            trace,
+            "ready",
+            &state.selection,
+            &format!("{}x{}", state.skin.width, state.skin.height),
+        )
+    }
+
+    fn commit(mut self, states: &mut Vec<Box<WindowState>>) {
+        let mut state = self.0.take().unwrap();
+        state.committed = true;
+        // SAFETY: The boxed state is live throughout synchronous Win32 callbacks.
+        unsafe {
+            ShowWindow(state.window, SW_SHOWNOACTIVATE);
+            UpdateWindow(state.window);
+        }
+        states.push(state);
+    }
+}
+
+impl Drop for PendingWidget {
+    fn drop(&mut self) {
+        if let Some(window) = self.0.as_ref().map(|state| state.window) {
+            // SAFETY: The pending widget was never published. Destroy it before freeing its state.
+            unsafe { DestroyWindow(window) };
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -219,11 +255,25 @@ impl Runtime<'_> {
     fn add(
         &self,
         states: &mut Vec<Box<WindowState>>,
+        selection: Selection,
+        skin: Skin,
+        trace: Option<File>,
+        profile_trace: &mut Option<File>,
+    ) -> Result<(), String> {
+        let prepared = self.prepare_widget(selection, skin, trace, profile_trace)?;
+        prepared.record_ready(profile_trace)?;
+        prepared.commit(states);
+        crate::plugins::finish_blur_loads();
+        Ok(())
+    }
+
+    fn prepare_widget(
+        &self,
         mut selection: Selection,
         mut skin: Skin,
         trace: Option<File>,
         profile_trace: &mut Option<File>,
-    ) -> Result<(), String> {
+    ) -> Result<PendingWidget, String> {
         if self.using_profile {
             skin.fade_duration = selection.fade_duration;
             (selection.x, selection.y) = selection.placement.resolve((skin.width, skin.height));
@@ -247,6 +297,7 @@ impl Runtime<'_> {
                 .map_err(|e| e.to_string())?,
             error: None,
             window: null_mut(),
+            committed: false,
             count: Rc::clone(self.count),
             draggable: selection.draggable,
             alpha,
@@ -302,24 +353,12 @@ impl Runtime<'_> {
                 {
                     return Err(last_error("SetTimer"));
                 }
-                ShowWindow(window, SW_SHOWNOACTIVATE);
-                UpdateWindow(window);
             }
-            record_profile(
-                profile_trace,
-                "ready",
-                &selection,
-                &format!("{}x{}", state.skin.width, state.skin.height),
-            )
+            Ok(())
         })();
-        if let Err(error) = result {
-            // SAFETY: No other thread uses the window's state.
-            unsafe { DestroyWindow(window) };
-            return Err(error);
-        }
-        states.push(state);
-        crate::plugins::finish_blur_loads();
-        Ok(())
+        let pending = PendingWidget(Some(state));
+        result?;
+        Ok(pending)
     }
 
     fn dispatch(&mut self, states: &mut Vec<Box<WindowState>>, trace: &mut Option<File>) {
@@ -690,50 +729,8 @@ impl Runtime<'_> {
                 file,
                 toggle,
             } => {
-                let root = self.root.ok_or("ActivateConfig needs a skin root")?;
                 let (config, file) = states[index].skin.config_target(&config, file.as_deref());
-                let current = self
-                    .find_target(states, index, Some(&config))
-                    .first()
-                    .copied();
-                if toggle && let Some(i) = current {
-                    return self.deactivate(&states[i], true);
-                }
-                let mut next = current
-                    .map_or(&selection, |i| &states[i].selection)
-                    .configured(root, &config, file.as_deref())?;
-                if current.is_none()
-                    && let Some(profile) = self.profile
-                {
-                    next.restore_settings(profile, &config, cursor_position())?;
-                }
-                if let Some(i) = current
-                    && states[i].selection.path == next.path
-                {
-                    show_fade(&mut states[i], true, false);
-                    return Ok(());
-                }
-                let (skin, _) = Skin::load_selected(&next, Some(root))?;
-                self.add(states, next, skin, None, trace)?;
-                if let Some(i) = current {
-                    unsafe { DestroyWindow(states[i].window) };
-                }
-                if let Some(profile) = self.profile {
-                    let active = &states.last().ok_or("Missing activated skin")?.selection;
-                    write_ini(
-                        profile,
-                        &config,
-                        "Active",
-                        &active.active_index()?.to_string(),
-                    )?;
-                    if active.save_position {
-                        for (key, coordinate) in [("WindowX", active.x), ("WindowY", active.y)] {
-                            if read_ini(profile, &config, key)?.is_empty() {
-                                write_ini(profile, &config, key, &coordinate.to_string())?;
-                            }
-                        }
-                    }
-                }
+                self.activate(states, &config, file.as_deref(), toggle, trace)?;
             }
             SkinEffect::WriteKey(values) => {
                 let path = if values.len() == 3 {
@@ -2090,7 +2087,7 @@ unsafe extern "system" fn window_proc(
                 KillTimer(window, FADE_TIMER);
                 if !state.is_null() && (*state).window == window {
                     let action = (*state).skin.lifecycle.close.clone();
-                    if !action.is_empty() {
+                    if (*state).committed && !action.is_empty() {
                         (*state).invoke(&action, false);
                     }
                     (*state).cancel_delays();

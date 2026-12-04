@@ -179,7 +179,7 @@ impl Administration {
             }
             Event::Save(name) => {
                 let p = rt.profile.ok_or("Saving a layout requires a profile")?;
-                let path = layout_path(p, &name)?;
+                let path = super::configuration::layout_path(p, &name)?;
                 std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
                 if !path.exists()
                     || unsafe {
@@ -191,7 +191,7 @@ impl Administration {
                         )
                     } == IDYES
                 {
-                    replace_copy(p, &path, None)?;
+                    super::configuration::PendingProfile::copy(p, &path)?.install()?;
                 }
                 self.manager(rt, states);
             }
@@ -209,7 +209,7 @@ impl Administration {
                 if let Some(i) = active {
                     rt.deactivate(&states[i], true)?;
                 } else {
-                    activate(rt, states, &config, Some(&file), trace)?;
+                    rt.activate(states, &config, Some(&file), false, trace)?;
                 }
                 self.manager(rt, states);
             }
@@ -221,7 +221,9 @@ impl Administration {
             Event::GameSettings(processes, start, stop) => {
                 let profile = rt.profile.ok_or("Missing profile")?;
                 for name in [&start, &stop] {
-                    if !name.is_empty() && !layout_path(profile, name)?.is_file() {
+                    if !name.is_empty()
+                        && !super::configuration::layout_path(profile, name)?.is_file()
+                    {
                         return Err(format!("Unknown layout {name}"));
                     }
                 }
@@ -268,16 +270,16 @@ impl Administration {
                                 rt.deactivate(s, false)?;
                             }
                         } else {
-                            load_layout(rt, states, &self.options.start, trace)?;
+                            rt.load_layout(states, &self.options.start, trace)?;
                         }
                     } else if self.options.stop.is_empty() {
                         if self.options.start.is_empty() {
-                            reload_profile(rt, states, trace)?;
+                            rt.reload_profile(states, trace)?;
                         } else {
-                            load_layout(rt, states, "@Backup", trace)?;
+                            rt.load_layout(states, "@Backup", trace)?;
                         }
                     } else {
-                        load_layout(rt, states, &self.options.stop, trace)?;
+                        rt.load_layout(states, &self.options.stop, trace)?;
                     }
                     self.game = want;
                     if controller::manager_open() {
@@ -382,22 +384,22 @@ impl Administration {
                 controller::diagnostics(&String::from_utf8_lossy(&text).replace('\n', "\r\n"))?;
             }
             "!refreshapp" => {
-                reload_profile(rt, states, trace)?;
+                rt.reload_profile(states, trace)?;
                 if controller::manager_open() {
                     self.manager(rt, states);
                 }
             }
-            "!loadlayout" => load_layout(
-                rt,
-                states,
-                args.first().ok_or("Missing layout name")?,
-                trace,
-            )?,
-            "!activateconfig" | "!toggleconfig" => activate(
-                rt,
+            "!loadlayout" => {
+                rt.load_layout(states, args.first().ok_or("Missing layout name")?, trace)?;
+                if controller::manager_open() {
+                    self.manager(rt, states);
+                }
+            }
+            "!activateconfig" | "!toggleconfig" => rt.activate(
                 states,
                 args.first().ok_or("Missing skin name")?,
                 args.get(1).map(String::as_str),
+                verb == "!toggleconfig",
                 trace,
             )?,
             "!editskin" => {
@@ -469,152 +471,6 @@ impl Administration {
         Ok(())
     }
 }
-// Select a file without needing another skin to be active.
-fn activate(
-    rt: &Runtime<'_>,
-    states: &mut Vec<Box<WindowState>>,
-    config: &str,
-    file: Option<&str>,
-    trace: &mut Option<File>,
-) -> Result<(), String> {
-    let root = rt.root.ok_or("Missing skin directory")?;
-    let profile = rt.profile.ok_or("Missing profile")?;
-    let seed = Selection::from_options(
-        root.join("unused.ini"),
-        profile.parent().map(Path::to_path_buf),
-        &Default::default(),
-        (0, 0),
-    )?;
-    let mut selection = seed.configured(root, config, file)?;
-    selection.restore_settings(profile, config, (0, 0))?;
-    let active = selection.active_index()?;
-    let (skin, _) = Skin::load_selected(&selection, Some(root))?;
-    let old = rt.find_target(states, 0, Some(config));
-    for i in old {
-        rt.deactivate(&states[i], false)?;
-    }
-    rt.add(states, selection, skin, None, trace)?;
-    write_ini(profile, config, "Active", &active.to_string())
-}
-fn reload_profile(
-    rt: &Runtime<'_>,
-    states: &mut Vec<Box<WindowState>>,
-    trace: &mut Option<File>,
-) -> Result<(), String> {
-    let profile = rt
-        .profile
-        .ok_or("Refreshing all skins requires a profile")?;
-    let config = Profile::read(profile)?;
-    let mut prepared = Vec::new();
-    for e in config.errors {
-        log_skin_error(profile, &e);
-    }
-    for s in config.selections {
-        match Skin::load_selected(&s, Some(&config.root)) {
-            Ok((skin, _)) => prepared.push((s, skin)),
-            Err(e) => log_skin_error(&s.path, &e),
-        }
-    }
-    for s in states.iter().filter(|s| !s.window.is_null()) {
-        rt.deactivate(s, false)?;
-    }
-    for (selection, skin) in prepared {
-        let path = selection.path.clone();
-        if let Err(e) = rt.add(states, selection, skin, None, trace) {
-            log_skin_error(&path, &e);
-        }
-    }
-    Ok(())
-}
-fn layout_path(profile: &Path, name: &str) -> Result<PathBuf, String> {
-    let mut parts = Path::new(name).components();
-    if !matches!(parts.next(), Some(std::path::Component::Normal(_)))
-        || parts.next().is_some()
-        || name.contains([':', '/', '\\'])
-        || name.ends_with(['.', ' '])
-    {
-        return Err("Invalid layout name".into());
-    }
-    Ok(profile
-        .parent()
-        .ok_or("Missing settings directory")?
-        .join("Layouts")
-        .join(name)
-        .join("Rainmeter.ini"))
-}
-fn load_layout(
-    rt: &Runtime<'_>,
-    states: &mut Vec<Box<WindowState>>,
-    name: &str,
-    trace: &mut Option<File>,
-) -> Result<(), String> {
-    let profile = rt.profile.ok_or("Loading a layout requires a profile")?;
-    let source = layout_path(profile, name)?;
-    if !source.is_file() {
-        return Err(format!("Missing layout {name}"));
-    }
-    if !name.eq_ignore_ascii_case("@Backup") {
-        let backup = layout_path(profile, "@Backup")?;
-        std::fs::create_dir_all(backup.parent().unwrap()).map_err(|e| e.to_string())?;
-        replace_copy(profile, &backup, None)?;
-    }
-    replace_copy(&source, profile, Some(profile))?;
-    reload_profile(rt, states, trace)?;
-    let bg = source.with_file_name("Wallpaper.bmp");
-    if bg.is_file() {
-        wallpaper(&bg, None)?;
-    }
-    Ok(())
-}
-fn replace_copy(src: &Path, dst: &Path, preserve: Option<&Path>) -> Result<(), String> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    let tmp = dst.with_extension(format!("{}.tmp", std::process::id()));
-    let result = (|| {
-        std::fs::copy(src, &tmp).map_err(|e| e.to_string())?;
-        if let Some(old) = preserve {
-            for key in [
-                "SkinPath",
-                "ConfigEditor",
-                "Logging",
-                "DisableVersionCheck",
-                "DisableAutoUpdate",
-                "Language",
-                "NormalStayDesktop",
-                "SelectedColor",
-                "HardwareAcceleration",
-                "TrayExecuteM",
-                "TrayExecuteR",
-                "TrayExecuteDM",
-                "TrayExecuteDR",
-            ] {
-                let v = read_ini(old, "Rainmeter", key)?;
-                if !v.is_empty()
-                    && (!key.starts_with("Tray") || read_ini(&tmp, "Rainmeter", key)?.is_empty())
-                {
-                    write_ini(&tmp, "Rainmeter", key, &v)?;
-                }
-            }
-            Profile::read(&tmp)?;
-        }
-        if unsafe {
-            MoveFileExW(
-                wide(&tmp).as_ptr(),
-                wide(dst).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    result
-}
 fn fullscreen() -> bool {
     use windows_sys::Win32::UI::Shell::{
         QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
@@ -654,7 +510,7 @@ fn running(names: &[String]) -> bool {
         found
     }
 }
-fn wallpaper(path: &Path, style: Option<&str>) -> Result<(), String> {
+pub(super) fn wallpaper(path: &Path, style: Option<&str>) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::*;
     if !path.is_file() {
         return Err(format!("Missing wallpaper {}", path.display()));

@@ -7,15 +7,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, c_void};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::rc::Rc;
+use std::rc::{Rc, Weak as RcWeak};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
@@ -395,7 +398,7 @@ impl PluginHost {
         let module = match modules.get(&path) {
             Some(module) => Rc::clone(module),
             None => {
-                let module = Rc::new(Module::load(&path)?);
+                let module = Module::load_plugin(&path)?;
                 modules.insert(path, Rc::clone(&module));
                 module
             }
@@ -690,9 +693,124 @@ impl Drop for SdkMeasure {
     }
 }
 
-struct Module(HMODULE);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PluginFile {
+    volume: u32,
+    index: (u32, u32),
+    size: (u32, u32),
+    written: (u32, u32),
+}
+
+impl PluginFile {
+    fn read(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: The file handle is valid while the owner is live and info accepts the result.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(format!(
+                "{}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self {
+            volume: info.dwVolumeSerialNumber,
+            index: (info.nFileIndexHigh, info.nFileIndexLow),
+            size: (info.nFileSizeHigh, info.nFileSizeLow),
+            written: (
+                info.ftLastWriteTime.dwHighDateTime,
+                info.ftLastWriteTime.dwLowDateTime,
+            ),
+        })
+    }
+}
+
+struct TemporaryDll(PathBuf);
+
+impl TemporaryDll {
+    fn link(path: &Path) -> Result<Self, String> {
+        static NEXT_DLL: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let id = NEXT_DLL.fetch_add(1, Ordering::Relaxed);
+            let alias =
+                path.with_file_name(format!(".rainmeter-plugin-{}-{id}.dll", std::process::id()));
+            match std::fs::hard_link(path, &alias) {
+                Ok(()) => return Ok(Self(alias)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "Could not stage updated plugin {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TemporaryDll {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct PluginImage {
+    file: PluginFile,
+    module: RcWeak<Module>,
+}
+
+thread_local! {
+    static PLUGIN_IMAGES: RefCell<HashMap<PathBuf, Vec<PluginImage>>> = RefCell::new(HashMap::new());
+}
+
+struct Module(HMODULE, Option<TemporaryDll>);
 
 impl Module {
+    fn load_plugin(path: &Path) -> Result<Rc<Self>, String> {
+        let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+        let file = PluginFile::read(&path)?;
+        let (loaded, overlaps) = PLUGIN_IMAGES.with_borrow_mut(|images| {
+            images.retain(|_, versions| {
+                versions.retain(|image| image.module.strong_count() > 0);
+                !versions.is_empty()
+            });
+            let versions = images.get(&path);
+            (
+                versions.and_then(|versions| {
+                    versions.iter().find_map(|image| {
+                        (image.file == file)
+                            .then(|| image.module.upgrade())
+                            .flatten()
+                    })
+                }),
+                versions.is_some(),
+            )
+        });
+        if let Some(module) = loaded {
+            return Ok(module);
+        }
+
+        // Windows reuses the old mapping for the original filename until every owner unloads it.
+        // A sibling hard link gives the new file a distinct loader path without changing dependency lookup.
+        let temporary = overlaps.then(|| TemporaryDll::link(&path)).transpose()?;
+        let load_path = temporary
+            .as_ref()
+            .map_or(path.as_path(), |alias| alias.0.as_path());
+        let mut module = Self::load(load_path)?;
+        module.1 = temporary;
+        if PluginFile::read(&path)? != file {
+            return Err(format!("Plugin changed while loading: {}", path.display()));
+        }
+        let module = Rc::new(module);
+        PLUGIN_IMAGES.with_borrow_mut(|images| {
+            images.entry(path).or_default().push(PluginImage {
+                file,
+                module: Rc::downgrade(&module),
+            });
+        });
+        Ok(module)
+    }
+
     fn load(path: &Path) -> Result<Self, String> {
         let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
         let wide_path = wide(&absolute);
@@ -713,7 +831,7 @@ impl Module {
                 std::io::Error::last_os_error()
             ))
         } else {
-            Ok(Self(module))
+            Ok(Self(module, None))
         }
     }
 
