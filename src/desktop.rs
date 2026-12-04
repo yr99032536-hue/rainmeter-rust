@@ -202,7 +202,7 @@ impl PendingWidget {
         )
     }
 
-    fn commit(mut self, states: &mut Vec<Box<WindowState>>) {
+    fn commit(mut self) -> Box<WindowState> {
         let mut state = self.0.take().unwrap();
         state.committed = true;
         // SAFETY: The boxed state is live throughout synchronous Win32 callbacks.
@@ -210,7 +210,7 @@ impl PendingWidget {
             ShowWindow(state.window, SW_SHOWNOACTIVATE);
             UpdateWindow(state.window);
         }
-        states.push(state);
+        state
     }
 }
 
@@ -262,7 +262,7 @@ impl Runtime<'_> {
     ) -> Result<(), String> {
         let prepared = self.prepare_widget(selection, skin, trace, profile_trace)?;
         prepared.record_ready(profile_trace)?;
-        prepared.commit(states);
+        states.push(prepared.commit());
         crate::plugins::finish_blur_loads();
         Ok(())
     }

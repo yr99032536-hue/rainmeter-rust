@@ -62,7 +62,7 @@ impl Runtime<'_> {
         if let Some(index) = current {
             self.deactivate(&states[index], false)?;
         }
-        widget.commit(states);
+        states.push(widget.commit());
         crate::plugins::finish_blur_loads();
         Ok(())
     }
@@ -110,7 +110,7 @@ impl Runtime<'_> {
             unsafe { DestroyWindow(state.window) };
         }
         for widget in widgets {
-            widget.commit(states);
+            states.push(widget.commit());
         }
         crate::plugins::finish_blur_loads();
     }
