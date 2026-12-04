@@ -375,7 +375,7 @@ impl Meter {
                         .as_ref()
                         .and_then(|font| font.extent(text, inline).ok())
                         .unwrap_or_else(|| {
-                            crate::desktop::text_extent(text, *size, face, *bold, *italic)
+                            crate::desktop::render::text_extent(text, *size, face, *bold, *italic)
                         });
                     if *auto_width {
                         self.width = width;
@@ -726,7 +726,7 @@ impl Skin {
             ini::read_with_variables(path, skins_root, builtins)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
         if let Some(resources) = variables.get("@") {
-            crate::desktop::load_private_fonts(Path::new(resources));
+            crate::desktop::render::load_private_fonts(Path::new(resources));
         }
         let mut skin = Self::from_sections(&sections, &variables, path, &mut warnings)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -3119,7 +3119,9 @@ fn parse_meter(
             let (natural_width, natural_height) = accurate_font
                 .as_ref()
                 .and_then(|font| font.extent(&text, &inline).ok())
-                .unwrap_or_else(|| crate::desktop::text_extent(&text, size, face, bold, italic));
+                .unwrap_or_else(|| {
+                    crate::desktop::render::text_extent(&text, size, face, bold, italic)
+                });
             let width = integer_option(options, "w", natural_width)?;
             let height = integer_option(options, "h", natural_height)?;
             let (align, vertical) = text_alignment(option(options, "stringalign", ""))

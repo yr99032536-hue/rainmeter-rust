@@ -83,8 +83,9 @@ impl AlphaSurface {
         if bars_only && self.render(|dc| crate::shape::draw_bars(dc, skin).is_ok()) {
             return;
         }
+        let draw_list = crate::desktop::render::DrawList::new(skin);
         self.render(|dc| {
-            crate::desktop::draw_contents(dc, skin);
+            draw_list.paint(dc);
             true
         });
     }
@@ -494,6 +495,30 @@ mod tests {
     }
 
     #[test]
+    fn container_draws_visible_children_in_order_and_clips_them() {
+        let skin = Skin::from_ini(
+            "[Clip]\nMeter=Image\nX=2\nY=2\nW=4\nH=4\nSolidColor=255,255,255\n\
+             [Base]\nMeter=Image\nContainer=Clip\nW=5\nH=5\nSolidColor=255,0,0\n\
+             [Upper]\nMeter=Image\nContainer=Clip\nX=1\nY=1\nW=2\nH=2\nSolidColor=0,255,0\n\
+             [Hidden]\nMeter=Image\nContainer=Clip\nW=4\nH=4\nHidden=1\nSolidColor=0,0,255\n\
+             [Size]\nMeter=Image\nW=8\nH=8",
+        )
+        .unwrap();
+        let mut surface = AlphaSurface::new(skin.width, skin.height).unwrap();
+        surface.render_skin(&skin);
+        let pixels = surface.black.pixels();
+        for (x, y, expected) in [
+            (1, 1, [0; 4]),
+            (2, 2, [0, 0, 255, 255]),
+            (3, 3, [0, 255, 0, 255]),
+            (5, 5, [0, 0, 255, 255]),
+            (6, 6, [0; 4]),
+        ] {
+            assert_eq!(pixels[y * skin.width as usize + x], expected, "({x},{y})");
+        }
+    }
+
+    #[test]
     fn batched_bars_match_reference_bgra_at_every_pixel() {
         let mut skin = Skin::from_ini(
             r#"
@@ -542,8 +567,9 @@ BarColor=42,98,44,255
         for tick in 0..=17 {
             skin.update(tick, &time);
             assert!(batched.render(|dc| crate::shape::draw_bars(dc, &skin).is_ok()));
+            let draw_list = crate::desktop::render::DrawList::new(&skin);
             reference.render(|dc| {
-                crate::desktop::draw_contents(dc, &skin);
+                draw_list.paint(dc);
                 true
             });
             for (i, (got, want)) in batched

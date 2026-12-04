@@ -174,7 +174,7 @@ impl NumericOption {
                         .as_ref()
                         .and_then(|font| font.extent(text, inline).ok())
                         .unwrap_or_else(|| {
-                            crate::desktop::text_extent(text, next, face, *bold, *italic)
+                            crate::desktop::render::text_extent(text, next, face, *bold, *italic)
                         });
                     if *auto_width {
                         *w = nw;
