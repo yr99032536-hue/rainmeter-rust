@@ -51,6 +51,7 @@ pub struct Skin {
     pub has_buttons: bool,
     pub bitmap_transition_ms: Option<u32>,
     measures: Vec<Measure>,
+    measure_names: HashMap<String, usize>,
     conditions: conditions::Conditions,
     variable_formulas: Vec<(usize, String)>,
     plugin_config: Option<PluginConfig>,
@@ -878,13 +879,7 @@ impl Skin {
                 .iter()
                 .any(|m| matches!(m.kind, MeasureKind::Script(_)))
                 .then(|| {
-                    script::Templates::new(
-                        path,
-                        sections,
-                        &measure_names,
-                        accurate_text,
-                        private_fonts.clone(),
-                    )
+                    script::Templates::new(path, sections, accurate_text, private_fonts.clone())
                 }),
             source_path: path.to_owned(),
             script_error: None,
@@ -969,6 +964,7 @@ impl Skin {
                 .to_path_buf(),
             binding_buffer: String::new(),
             window: std::ptr::null_mut(),
+            measure_names,
         };
         skin.update(0, &clock::local());
         skin.layout_meters();
@@ -1559,6 +1555,21 @@ impl Skin {
         changes
     }
 
+    fn measure_index_by_name(&self, name: &str) -> Option<usize> {
+        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            self.measure_names.get(&name.to_ascii_lowercase()).copied()
+        } else {
+            self.measure_names.get(name).copied()
+        }
+    }
+
+    fn web_measure(&self, name: &str) -> Option<&WebMeasure> {
+        match &self.measures[self.measure_index_by_name(name)?].kind {
+            MeasureKind::WebParser(web) => Some(web),
+            _ => None,
+        }
+    }
+
     fn read_web_references(&mut self, commands: &mut Vec<String>) {
         for child in 0..self.measures.len() {
             let MeasureKind::WebParser(web) = &self.measures[child].kind else {
@@ -1567,20 +1578,15 @@ impl Skin {
             let Some((parent, index)) = web.reference() else {
                 continue;
             };
-            let Some((base, value, version)) = self.measures.iter().find_map(|m| {
-                let MeasureKind::WebParser(p) = &m.kind else {
-                    return None;
-                };
-                (m.name == parent && p.version() != web.parent_version()).then(|| {
-                    (
-                        p.base_url().to_owned(),
-                        p.capture(index).to_owned(),
-                        p.version(),
-                    )
-                })
-            }) else {
+            let Some(source) = self.web_measure(parent) else {
                 continue;
             };
+            let version = source.version();
+            if version == web.parent_version() {
+                continue;
+            }
+            let base = source.base_url().to_owned();
+            let value = source.capture(index).to_owned();
             if let MeasureKind::WebParser(web) = &mut self.measures[child].kind
                 && let Some(action) = web.set_reference(base, value, version, self.window)
                 && !action.is_empty()

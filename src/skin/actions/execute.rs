@@ -416,15 +416,9 @@ impl Skin {
         if self.variable_formulas.is_empty() {
             return;
         }
-        let names = self
-            .measures
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (m.name.clone(), i))
-            .collect();
         for (index, template) in &self.variable_formulas {
             let source = expand_variables(template, &self.variables, 0);
-            if let Ok(expression) = formula::Expression::parse(&source, &names) {
+            if let Ok(expression) = formula::Expression::parse(&source, &self.measure_names) {
                 let old = self.measures[*index].number(tick);
                 self.measures[*index].kind = MeasureKind::Calculated {
                     expression: Box::new(expression),
@@ -438,13 +432,10 @@ impl Skin {
         if let Some(name) = text
             .strip_prefix('[')
             .and_then(|text| text.strip_suffix(']'))
-            && let Some(measure) = self
-                .measures
-                .iter()
-                .find(|m| m.name.eq_ignore_ascii_case(name))
+            && let Some(index) = self.measure_index_by_name(name)
         {
             let mut result = String::new();
-            measure.write_text(&mut result, tick, 0);
+            self.measures[index].write_text(&mut result, tick, 0);
             return result;
         }
         expand_variables(text, &self.variables, 0)
@@ -456,22 +447,13 @@ impl Skin {
         let Some(name) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
             return false;
         };
-        let lookup = |name: &str| {
-            self.measures.iter().find_map(|m| {
-                if m.name.eq_ignore_ascii_case(name)
-                    && let MeasureKind::WebParser(web) = &m.kind
-                {
-                    Some(web)
-                } else {
-                    None
-                }
-            })
-        };
-        let Some(web) = lookup(name) else {
+        let Some(web) = self.web_measure(name) else {
             return false;
         };
         if let Some((parent, index)) = web.reference() {
-            !lookup(parent).is_some_and(|p| p.has_capture(Some(index)))
+            !self
+                .web_measure(parent)
+                .is_some_and(|p| p.has_capture(Some(index)))
         } else {
             !web.has_capture(None)
         }
@@ -483,13 +465,7 @@ impl Skin {
             return Some(raw);
         };
         let (name, suffix) = reference.split_once(']')?;
-        let web = self
-            .measures
-            .iter()
-            .find(|measure| measure.name.eq_ignore_ascii_case(name))?;
-        let MeasureKind::WebParser(web) = &web.kind else {
-            return None;
-        };
+        let web = self.web_measure(name)?;
         let value = web.value();
         let url = format!("{value}{suffix}");
         // Server response text can supply a URL only, never a local program or arguments.

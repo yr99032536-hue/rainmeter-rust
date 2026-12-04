@@ -610,7 +610,6 @@ impl Skin {
 pub(super) struct Templates {
     path: PathBuf,
     sections: Rc<HashMap<String, Options>>,
-    names: HashMap<String, usize>,
     accurate: bool,
     fonts: Option<PathBuf>,
     dirty: HashSet<String>,
@@ -620,7 +619,6 @@ impl Templates {
     pub(super) fn new(
         path: &Path,
         sections: &[super::Section],
-        names: &HashMap<String, usize>,
         accurate: bool,
         fonts: Option<PathBuf>,
     ) -> Self {
@@ -631,7 +629,6 @@ impl Templates {
                 .map(|s| (s.name.clone(), s.options.clone()))
                 .collect::<HashMap<_, _>>()
                 .into(),
-            names: names.clone(),
             accurate,
             fonts,
             dirty: HashSet::new(),
@@ -648,12 +645,6 @@ impl Skin {
                 root,
                 self.variables.as_ref().clone(),
             ) {
-                let names = self
-                    .measures
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| (m.name.clone(), i))
-                    .collect();
                 let accurate = sections
                     .iter()
                     .find(|s| s.name == "rainmeter")
@@ -662,7 +653,6 @@ impl Skin {
                 self.script_templates = Some(Templates::new(
                     &self.source_path,
                     &sections,
-                    &names,
                     accurate,
                     self.variables.get("@").map(|r| Path::new(r).join("Fonts")),
                 ));
@@ -723,27 +713,29 @@ impl Skin {
             }
             return true;
         }
-        if key == "formula" && super::option(section, "measure", "").eq_ignore_ascii_case("calc") {
-            match formula::Expression::calc(
-                &expand_variables(value, &self.variables, 0),
-                &cache.names,
-                section,
-            ) {
-                Ok(formula::Expression::Literal(v)) => {
-                    self.measures[cache.names[&name]].kind = super::MeasureKind::Number(v)
-                }
-                Ok(expr) => {
-                    self.measures[cache.names[&name]].kind = super::MeasureKind::Calculated {
-                        expression: Box::new(expr),
-                        value: 0.0,
+        if let Some(&index) = self.measure_names.get(&name) {
+            if key == "formula"
+                && super::option(section, "measure", "").eq_ignore_ascii_case("calc")
+            {
+                match formula::Expression::calc(
+                    &expand_variables(value, &self.variables, 0),
+                    &self.measure_names,
+                    section,
+                ) {
+                    Ok(formula::Expression::Literal(v)) => {
+                        self.measures[index].kind = super::MeasureKind::Number(v)
                     }
+                    Ok(expr) => {
+                        self.measures[index].kind = super::MeasureKind::Calculated {
+                            expression: Box::new(expr),
+                            value: 0.0,
+                        }
+                    }
+                    Err(e) => self.script_error = Some(format!("[{name}] {e}")),
                 }
-                Err(e) => self.script_error = Some(format!("[{name}] {e}")),
+                section.insert(key, value.to_owned());
+                return true;
             }
-            section.insert(key, value.to_owned());
-            return true;
-        }
-        if let Some(&index) = cache.names.get(&name) {
             match key.as_str() {
                 "disabled" => {
                     self.measures[index].disabled = parse_number(value).unwrap_or(0.) != 0.
@@ -795,7 +787,7 @@ impl Skin {
                 return true;
             }
             let expanded = super::expand_options(section, &self.variables);
-            match super::parse_measure(&name, &expanded, &cache.names, &self.folder) {
+            match super::parse_measure(&name, &expanded, &self.measure_names, &self.folder) {
                 Ok(next) => self.measures[index] = next,
                 Err(error) => eprintln!("[{name}] !SetOption: {error}"),
             }
@@ -824,7 +816,7 @@ impl Skin {
                 &meter.name,
                 &mut options,
                 &self.measures,
-                &cache.names,
+                &self.measure_names,
                 &cache.path,
                 (cache.accurate, cache.fonts.as_deref()),
                 &mut Vec::new(),

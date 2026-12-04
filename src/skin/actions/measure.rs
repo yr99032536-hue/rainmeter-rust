@@ -31,7 +31,16 @@ impl Skin {
         tick: u64,
         changes: &mut SkinChanges,
     ) {
-        for index in 0..self.measures.len() {
+        let indices = match target {
+            Target::Named(name) => {
+                let Some(index) = self.measure_index_by_name(name) else {
+                    return;
+                };
+                index..index + 1
+            }
+            _ => 0..self.measures.len(),
+        };
+        for index in indices {
             let measure = &mut self.measures[index];
             if !target.matches(&measure.name, &measure.groups) {
                 continue;
@@ -62,11 +71,7 @@ impl Skin {
         tick: u64,
         changes: &mut SkinChanges,
     ) {
-        let Some(index) = self
-            .measures
-            .iter()
-            .position(|m| m.name.eq_ignore_ascii_case(name))
-        else {
+        let Some(index) = self.measure_index_by_name(name) else {
             return;
         };
         if matches!(self.measures[index].kind, MeasureKind::Script(_)) {
